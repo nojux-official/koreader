@@ -67,7 +67,9 @@ local external = require("device/thirdparty"):new{
 local Device = Generic:extend{
     model = "SDL",
     isSDL = yes,
-    home_dir = os.getenv("XDG_DOCUMENTS_DIR") or os.getenv("HOME"),
+    -- USERPROFILE is the Windows home; HOME is usually unset there, and a nil
+    -- home_dir crashes font_settings.lua on first boot.
+    home_dir = os.getenv("XDG_DOCUMENTS_DIR") or os.getenv("HOME") or os.getenv("USERPROFILE"),
     hasBattery = SDL.getPowerInfo,
     hasKeyboard = yes,
     hasKeys = yes,

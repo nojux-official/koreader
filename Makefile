@@ -126,6 +126,10 @@ $(call release_excludes,$(or $2,koreader)/)
 endef
 
 all: base mo
+ifdef WIN32
+	@echo "[*] Reset win32 staging tree (MSYS2 ln degrades to a copy, which cannot overwrite)"
+	rm -rf $(INSTALL_DIR)/koreader
+endif
 	install -d $(INSTALL_DIR)/koreader
 	rm -f $(INSTALL_DIR)/koreader/git-rev; echo "$(VERSION)_$(DIST)" > $(INSTALL_DIR)/koreader/git-rev
 ifdef ANDROID

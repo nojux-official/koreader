@@ -1,0 +1,104 @@
+LIBRARY posix-shim
+EXPORTS
+    ; clocks and calendar time
+    clock_gettime       = shim_clock_gettime
+    clock_getres        = shim_clock_getres
+    gettimeofday        = shim_gettimeofday
+    settimeofday        = shim_settimeofday
+    time                = shim_time
+    gmtime              = shim_gmtime
+    gmtime_r            = shim_gmtime_r
+    localtime           = shim_localtime
+    localtime_r         = shim_localtime_r
+    timegm              = shim_timegm
+
+    ; file descriptors
+    open                = shim_open
+    close               = shim_close
+    access              = shim_access
+    dup2                = shim_dup2
+    fileno              = shim_fileno
+    read                = shim_read
+    write               = shim_write
+    lseek               = shim_lseek
+    ftruncate           = shim_ftruncate
+    fsync               = shim_fsync
+    fdatasync           = shim_fdatasync
+    fchmod              = shim_fchmod
+    fcntl               = shim_fcntl
+    pipe                = shim_pipe
+
+    ; file and filesystem info
+    stat                = shim_stat
+    lstat               = shim_lstat
+    fstat               = shim_fstat
+    statvfs             = shim_statvfs
+
+    ; memory mapping
+    mmap                = shim_mmap
+    munmap              = shim_munmap
+    shm_open            = shim_shm_open
+
+    ; process and scheduling
+    getpid              = shim_getpid
+    getppid             = shim_getppid
+    getuid              = shim_getuid
+    getgid              = shim_getgid
+    geteuid             = shim_geteuid
+    getegid             = shim_getegid
+    sleep               = shim_sleep
+    usleep              = shim_usleep
+    fork                = shim_fork
+    waitpid             = shim_waitpid
+    setsid              = shim_setsid
+    setpgid             = shim_setpgid
+    kill                = shim_kill
+    pause               = shim_pause
+    setpriority         = shim_setpriority
+    sched_setscheduler  = shim_sched_setscheduler
+    posix_fallocate     = shim_posix_fallocate
+    tcdrain             = shim_tcdrain
+    tcflush             = shim_tcflush
+    grantpt             = shim_grantpt
+    unlockpt            = shim_unlockpt
+    ptsname             = shim_ptsname
+    ioctl               = shim_ioctl
+    mq_open             = shim_mq_open
+    mq_close            = shim_mq_close
+    mq_receive          = shim_mq_receive
+    execl               = shim_execl
+    execlp              = shim_execlp
+    execvp              = shim_execvp
+
+    ; strings and environment
+    strdup              = shim_strdup
+    strcasecmp          = shim_strcasecmp
+    strncasecmp         = shim_strncasecmp
+    setenv              = shim_setenv
+    unsetenv            = shim_unsetenv
+    basename            = shim_basename
+    dirname             = shim_dirname
+    realpath            = shim_realpath
+
+    ; temporary names
+    mkstemps            = shim_mkstemps
+    mkdtemp             = shim_mkdtemp
+
+    ; networking
+    socket              = shim_socket
+    connect             = shim_connect
+    send                = shim_send
+    recv                = shim_recv
+    sendto              = shim_sendto
+    recvfrom            = shim_recvfrom
+    shutdown            = shim_shutdown
+    poll                = shim_poll
+    inet_aton           = shim_inet_aton
+    getifaddrs          = shim_getifaddrs
+    freeifaddrs         = shim_freeifaddrs
+    getnameinfo         = shim_getnameinfo
+    gai_strerror        = shim_gai_strerror
+    htons               = shim_htons
+    htonl               = shim_htonl
+    ntohs               = shim_ntohs
+    ntohl               = shim_ntohl
