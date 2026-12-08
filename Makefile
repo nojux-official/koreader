@@ -149,6 +149,9 @@ endif
 ifdef WIN32
 	@echo "[*] Install runtime libraries for win32..."
 	$(SYMLINK) $(WIN32_DIR)/*.dll $(INSTALL_DIR)/koreader/
+	@echo "[*] Install win32 interpreter entry points..."
+	cp -f $(OUTPUT_DIR)/luajit $(INSTALL_DIR)/koreader/luajit.exe
+	cp -f $(OUTPUT_DIR)/libs/lua51.dll $(INSTALL_DIR)/koreader/lua51.dll
 endif
 	@echo "[*] Install plugins"
 	$(SYMLINK) plugins $(INSTALL_DIR)/koreader/
