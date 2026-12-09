@@ -21,6 +21,11 @@ local T = ffiUtil.template
 -- We'll need a bunch of stuff for getifaddrs & co in Device:retrieveNetworkInfo
 require("ffi/posix_h")
 
+-- Installs the Win32 link-layer handler for ffi/netinfo (no-op elsewhere).
+if ffi.os == "Windows" then
+    require("device/win32_net")
+end
+
 ffi.cdef[[
 struct icmp_echo {
   uint8_t type;
@@ -720,6 +725,21 @@ local function inet_cksum(ptr, nleft)
 end
 
 function Device:ping4(ip)
+    if ffi.os == "Windows" then
+        -- Raw ICMP sockets need admin rights on Windows, and the busybox-ish
+        -- shell fallback below is not usable there either. Go through the
+        -- IcmpSendEcho2 shim instead.
+        local Win32Net = require("device/win32_net")
+        local start_time = time.now()
+        local ok, rtt_ms = Win32Net.ping(ip, 2000)
+        local elapsed = time.now() - start_time
+        if ok then
+            -- Callers expect an fts duration (microseconds), not milliseconds.
+            return true, time.ms(rtt_ms)
+        end
+        return false, elapsed
+    end
+
     -- Try an unprivileged ICMP socket first
     -- NOTE: This is disabled by default, barring custom distro setup during init, c.f., sysctl net.ipv4.ping_group_range
     --       It also requires Linux 3.0+ (https://github.com/torvalds/linux/commit/c319b4d76b9e583a5d88d6bf190e079c4e43213d)
@@ -867,6 +887,11 @@ function Device:ping4(ip)
 end
 
 function Device:getDefaultRoute(interface)
+    if ffi.os == "Windows" then
+        -- No /proc/net/route: ask the IP forwarding table via the shim.
+        return require("device/win32_net").default_route(interface)
+    end
+
     local fd = io.open("/proc/net/route", "re")
     if not fd then
         return

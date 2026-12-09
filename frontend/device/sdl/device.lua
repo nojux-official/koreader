@@ -502,8 +502,205 @@ function Emulator:initNetworkManager(NetworkMgr)
     NetworkMgr.isConnected = NetworkMgr.isWifiOn
 end
 
+--[[--
+Windows backend.
+
+Everything above the fake `Emulator` network manager is unusable here: there is no
+wpa_supplicant, no `/sys/class/net`, no `/proc/net/route`, and raw ICMP sockets need
+admin rights. The `koreader_*` entry points exported by `libs/posix-shim.dll` give us
+the same information through wlanapi and netioapi instead (c.f.,
+frontend/device/win32_net.lua), so this is a real backend: it flips the actual radio.
+--]]
+local Win32 = Emulator:extend{
+    model = "Windows",
+    -- Unlike the fake Emulator toggle, which only flips a settings key, we can really
+    -- drive the radio, so the framework is allowed to tear Wi-Fi down on its own.
+    hasSeamlessWifiToggle = yes,
+    -- No wpa_supplicant to talk to: no scanning, no network list, no credentials UI.
+    hasWifiManager = no,
+    -- And the OS owns DHCP, so there is no lease for us to restore behind its back.
+    hasWifiRestore = no,
+}
+
+-- WlanConnect issued while the radio is still coming up is dropped by most
+-- drivers, and the probe needed a few seconds after SetStateAsync(On) before a
+-- ping answered. The settle is short on purpose: complete_callback leads to
+-- NetworkMgr:connectivityCheck, which keeps polling for up to 45s.
+local WIN32_RADIO_SETTLE_S = 1.5
+
+function Win32:initNetworkManager(NetworkMgr)
+    local Win32Net = require("device/win32_net")
+    local interface = Win32Net.interface_name()
+
+    -- Whether we can really drive the radio decides the framework's behaviour:
+    -- with seamless toggling NetworkMgr:_abortWifiConnection() is allowed to
+    -- turn the Wi-Fi off again, and a toggle that silently does nothing would
+    -- make every failed connection tear the link down. When WinRT access is
+    -- denied we fall back to opening the Windows settings page, which needs
+    -- user interaction, exactly like Android.
+    if interface and not Win32Net.radio_control() then
+        logger.warn("Win32 network backend: radio is not software-controllable, deferring toggles to Windows settings")
+        self.hasSeamlessWifiToggle = no
+    end
+
+    if not interface then
+        -- Ethernet-only or headless host: there is no 802.11 adapter to manage. Behave
+        -- like a !hasWifiToggle platform and let Windows handle everything, otherwise
+        -- every network action would fail on a radio that does not exist.
+        logger.info("Win32 network backend: no Wi-Fi adapter found, deferring to the host")
+        function NetworkMgr:isWifiOn() return true end
+        function NetworkMgr:isConnected() return Win32Net.default_route() ~= nil end
+        function NetworkMgr:turnOnWifi(complete_callback)
+            if complete_callback then
+                complete_callback()
+            end
+        end
+        function NetworkMgr:turnOffWifi(complete_callback)
+            if complete_callback then
+                complete_callback()
+            end
+        end
+        return
+    end
+
+    logger.info("Win32 network backend: managing adapter", interface)
+
+    function NetworkMgr:getNetworkInterfaceName()
+        return interface
+    end
+
+    -- NOTE: This cannot be inferred from getifaddrs: the shim only publishes IFF_UP while
+    -- the adapter's OperStatus is up, and NetInfo:retrieve() drops entries without it, so
+    -- a powered-off adapter simply isn't in the list at all.
+    function NetworkMgr:isWifiOn()
+        local on = Win32Net.is_on()
+        if on == nil then
+            -- No wlanapi (WLANSVC stopped?): better than lying about a dead radio, we
+            -- report what we can actually observe.
+            return Win32Net.default_route(interface) ~= nil
+        end
+        return on
+    end
+
+    -- Closest Windows equivalent of NetworkMgr:ifHasAnAddress: associated (sysfs
+    -- operstate == "up") *and* routable. The OS runs the DHCP client, so a default route
+    -- via the adapter only shows up once there's a lease.
+    function NetworkMgr:isConnected()
+        if not Win32Net.is_connected() then
+            logger.dbg("Win32 network backend: not associated with an AP")
+            return false
+        end
+        if not Win32Net.default_route(interface) then
+            logger.dbg("Win32 network backend: no default route via", interface, "yet, DHCP pending")
+            return false
+        end
+        return true
+    end
+
+    -- The stock implementation only asks for `dns.msftncsi.com`, and that record is
+    -- frequently refused by consumer routers and by DNS filters that do not whitelist
+    -- Microsoft's NCSI domain (this host's resolver answers "Nonauthoritative host not
+    -- found"). NetworkMgr:isOnline() then reports offline on a perfectly working link,
+    -- and every download starts by prompting the user to turn Wi-Fi on. Probe a few
+    -- unrelated hosts instead: one answer is enough to prove resolution works.
+    function NetworkMgr:canResolveHostnames()
+        local socket = require("socket")
+
+        for _, host in ipairs({ "dns.msftncsi.com", "koreader.rocks", "www.google.com", "www.microsoft.com" }) do
+            if socket.dns.toip(host) then
+                return true
+            end
+        end
+
+        return false
+    end
+
+    -- Stand-in for the wpa_supplicant query NetworkMgr:connectivityCheck uses to track
+    -- which network the current lease belongs to.
+    function NetworkMgr:getCurrentNetwork()
+        local ssid = Win32Net.ssid()
+        if not ssid then
+            return nil
+        end
+        return { ssid = ssid }
+    end
+
+    -- Windows re-runs DHCP on its own when it roams to another network, so the stale
+    -- lease this guards against can't happen here. Answering honestly avoids the
+    -- pointless forced-reconnect loop in turnOnWifiAndWaitForConnection.
+    function NetworkMgr:hasLeaseForCurrentNetwork()
+        return self:isConnected()
+    end
+
+    -- NOTE: Deliberately *not* NetworkMgr:reconnectOrShowNetworkMenu: that path is entirely
+    -- wpa_supplicant driven, and we have no way of handing it credentials. Windows only
+    -- connects to profiles the user already saved.
+    function NetworkMgr:turnOnWifi(complete_callback)
+        local rc = Win32Net.set_radio(true)
+        if rc ~= 0 then
+            -- Plenty of drivers refuse software radio control outright while the radio is
+            -- already on, so this is a warning, not a failure.
+            logger.warn("Win32 network backend: enabling the radio returned rc", rc)
+            if not Win32Net.radio_control() then
+                -- We cannot switch it on ourselves: hand the user the Windows page, but
+                -- still run the callback, since the state we report is derived from the
+                -- real adapter, not from this write.
+                if Win32Net.open_settings() then
+                    logger.info("Win32 network backend: opened the Windows Wi-Fi settings page")
+                end
+            end
+        end
+
+        UIManager:scheduleIn(WIN32_RADIO_SETTLE_S, function()
+            -- Windows auto-connects as soon as the radio is up. Don't disturb an existing
+            -- association: reconnect picks an arbitrary saved profile.
+            if not Win32Net.is_connected() then
+                local conn = Win32Net.reconnect()
+                if conn == -1 then
+                    logger.warn("Win32 network backend: no saved Wi-Fi profile to connect to")
+                    -- Equivalent to returning false, which we can no longer do from here.
+                    NetworkMgr:_abortWifiConnection()
+                    return
+                elseif conn ~= 0 then
+                    logger.warn("Win32 network backend: WlanConnect returned rc", conn)
+                end
+            end
+
+            -- This is what schedules the connectivity check that emits NetworkConnected.
+            if complete_callback then
+                complete_callback()
+            end
+        end)
+    end
+
+    function NetworkMgr:turnOffWifi(complete_callback)
+        -- Tear the association down first: powering off the radio doesn't necessarily
+        -- disconnect immediately.
+        local rc = Win32Net.disconnect()
+        if rc ~= 0 then
+            logger.dbg("Win32 network backend: WlanDisconnect returned rc", rc)
+        end
+        rc = Win32Net.set_radio(false)
+        if rc ~= 0 then
+            logger.warn("Win32 network backend: disabling the radio returned rc", rc)
+            if not Win32Net.radio_control() and Win32Net.open_settings() then
+                logger.info("Win32 network backend: opened the Windows Wi-Fi settings page")
+            end
+        end
+
+        -- Always run it, however the calls fared: it broadcasts NetworkDisconnected and
+        -- clears pending_connection, so dropping it would wedge the whole framework.
+        if complete_callback then
+            complete_callback()
+        end
+    end
+end
+
 -------------- device probe ------------
-if os.getenv("APPIMAGE") then
+if ffi.os == "Windows" then
+    -- Always the real backend: the emulator-ish env vars below are meaningless here.
+    return Win32
+elseif os.getenv("APPIMAGE") then
     return AppImage
 elseif os.getenv("FLATPAK") then
     return Flatpak

@@ -13,10 +13,27 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
+/* initguid.h must precede every header that DECLAREs an IID we take the
+ * address of, otherwise the GUIDs stay extern and the link fails. */
+#include <initguid.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>   /* ShellExecuteW for the ms-settings fallback */
 #include <iphlpapi.h>
+#include <netioapi.h>
+#include <ipexport.h>
+#include <icmpapi.h>
+#include <wlanapi.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <inspectable.h>
+#include <asyncinfo.h>
+#include "windows.devices.radios.h"
+#include <ole2.h>
+#include <oleauto.h>
+#include <netlistmgr.h>
+#include <nldef.h>
 #include <io.h>
 #include <fcntl.h>
 #include <process.h>
@@ -67,6 +84,17 @@ struct s_statvfs {
 };
 struct s_sockaddr { unsigned short sa_family; char sa_data[14]; };
 struct s_pollfd   { int fd; short events; short revents; };
+/* MinGW has no sockaddr_ll, so the AF_PACKET-ish link entry we synthesise in
+ * shim_getifaddrs uses this POD mirror of the Linux layout (20 bytes). */
+struct s_sockaddr_ll {
+    unsigned short sll_family;
+    unsigned short sll_protocol;
+    int            sll_ifindex;
+    unsigned short sll_hatype;
+    unsigned char  sll_pkttype;
+    unsigned char  sll_halen;
+    unsigned char  sll_addr[8];
+};
 /* winsock2.h #defines s_addr, so this mirror avoids that member name. */
 struct s_in_addr  { unsigned long a; };
 struct s_ifaddrs {
@@ -88,6 +116,7 @@ typedef struct s_sockaddr S_sockaddr;
 typedef struct s_pollfd   S_pollfd;
 typedef struct s_in_addr  S_in_addr;
 typedef struct s_ifaddrs  S_ifaddrs;
+typedef struct s_sockaddr_ll S_sockaddr_ll;
 typedef struct tm         S_mingw_tm;
 
 #define S_ASSERT_SIZE(tag, n) \
@@ -102,6 +131,7 @@ S_ASSERT_SIZE(S_sockaddr, 16);
 S_ASSERT_SIZE(S_pollfd, 8);
 S_ASSERT_SIZE(S_ifaddrs, 56);
 S_ASSERT_SIZE(S_in_addr, 4);
+S_ASSERT_SIZE(S_sockaddr_ll, 20);
 
 /* Constants as posix_h.lua exports them, so both sides agree. */
 #define S_CLOCK_REALTIME         0
@@ -147,6 +177,14 @@ S_ASSERT_SIZE(S_in_addr, 4);
 #define S_IFF_UP       1u
 #define S_IFF_LOOPBACK 4u
 #define S_IFNAMSIZ     16
+/* Link-layer sentinel for the synthesised AF_PACKET-ish entry.  posix_h.lua
+ * declares AF_PACKET as 0 on windows_x64 (collides with AF_UNSPEC) and has no
+ * AF_LINK at all, so we pick a value that is neither AF_INET (2) nor AF_INET6
+ * (23) and therefore routes through NetInfo:_process_ifaddr. */
+#define S_AF_LINK      17
+/* Private bit: the adapter reports IF_TYPE_IEEE80211.  No Linux IFF_* flag
+ * occupies 0x4000, and netinfo.lua only tests IFF_UP/IFF_LOOPBACK. */
+#define S_IFF_WIRELESS 0x4000u
 
 /* ------------------------------------------------------------------ */
 /* Winsock bootstrap                                                   */
@@ -1150,15 +1188,56 @@ int shim_inet_aton(const char *cp, struct s_in_addr *inp)
  * getifaddrs over GetAdaptersAddresses.  One allocation per entry carries
  * the header, the interface name and the address storage, so freeifaddrs()
  * can release each block on its own.
+ *
+ * Besides the AF_INET/AF_INET6 unicast entries, every adapter that has a
+ * physical address also gets one S_AF_LINK entry carrying a sockaddr_ll.
+ * That mirrors the Linux AF_PACKET entry ffi/netinfo.lua expects, which is
+ * where the interface index and the MAC address come from.
  */
 struct if_entry {
     struct s_ifaddrs ifa;
     char             name[S_IFNAMSIZ];
-    char             addr[28];     /* struct sockaddr_in6 */
+    char             addr[28];     /* struct sockaddr_in6 / sockaddr_ll */
     char             netmask[16];  /* struct sockaddr_in  */
 };
 typedef struct if_entry S_if_entry;
 S_ASSERT_SIZE(S_if_entry, 120);
+
+/*
+ * Pick the name Lua sees.  AdapterName is a GUID and blows past IFNAMSIZ,
+ * which leaves truncated strings that match nothing the user recognises.
+ * FriendlyName ("Wi-Fi") is what the network panel should show, so prefer it
+ * and fall back to the GUID when it is absent or not representable.
+ */
+static void adapter_name(const IP_ADAPTER_ADDRESSES *a, char *out, size_t outsz)
+{
+    int n = 0;
+    out[0] = 0;
+    if (a->FriendlyName && a->FriendlyName[0]) {
+        n = WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1,
+                                out, (int)outsz - 1, NULL, NULL);
+    }
+    if (n <= 0) {
+        strncpy(out, a->AdapterName ? a->AdapterName : "unknown", outsz - 1);
+        out[outsz - 1] = 0;
+    }
+}
+
+static void link_entry(struct if_entry *e, const IP_ADAPTER_ADDRESSES *a,
+                       unsigned int flags, const char *name)
+{
+    struct s_sockaddr_ll *sl = (struct s_sockaddr_ll *)e->addr;
+    strcpy(e->name, name);
+    e->ifa.ifa_name  = e->name;
+    e->ifa.ifa_flags = flags;
+    sl->sll_family   = S_AF_LINK;
+    sl->sll_ifindex  = (int)(a->IfIndex ? a->IfIndex : a->Ipv6IfIndex);
+    sl->sll_hatype   = (unsigned short)a->IfType;
+    sl->sll_halen    = a->PhysicalAddressLength <= 8
+                     ? (unsigned char)a->PhysicalAddressLength : 8;
+    memcpy(sl->sll_addr, a->PhysicalAddress, sl->sll_halen);
+    e->ifa.ifa_addr = (struct s_sockaddr *)sl;
+}
 
 int shim_getifaddrs(struct s_ifaddrs **ifap)
 {
@@ -1190,17 +1269,26 @@ int shim_getifaddrs(struct s_ifaddrs **ifap)
         IP_ADAPTER_UNICAST_ADDRESS *u;
         unsigned int flags = S_IFF_UP;
         char name[S_IFNAMSIZ];
-        const char *an;
+        struct if_entry *e;
 
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) flags |= S_IFF_LOOPBACK;
+        if (a->IfType == IF_TYPE_IEEE80211) flags |= S_IFF_WIRELESS;
         if (a->OperStatus != IfOperStatusUp) flags &= ~S_IFF_UP;
-        an = a->AdapterName ? a->AdapterName : "unknown";
-        strncpy(name, an, S_IFNAMSIZ - 1);
-        name[S_IFNAMSIZ - 1] = 0;
+        adapter_name(a, name, sizeof(name));
+
+        /* Link-layer entry first: netinfo.lua keys interfaces by name, and
+         * the unicast entries below carry the identical name string. */
+        if (a->PhysicalAddressLength > 0) {
+            e = (struct if_entry *)calloc(1, sizeof(*e));
+            if (!e) { errno = S_ENOMEM; goto fail; }
+            link_entry(e, a, flags, name);
+            if (last) last->ifa.ifa_next = &e->ifa;
+            else first = e;
+            last = e;
+        }
 
         for (u = a->FirstUnicastAddress; u; u = u->Next) {
             struct sockaddr *sa = u->Address.lpSockaddr;
-            struct if_entry *e;
             if (!sa || u->Address.iSockaddrLength <= 0) continue;
             if (sa->sa_family != AF_INET && sa->sa_family != AF_INET6) continue;
             e = (struct if_entry *)calloc(1, sizeof(*e));
@@ -1287,4 +1375,839 @@ const char *shim_gai_strerror(int errcode)
 {
     ensure_wsa();
     return gai_strerrorA(errcode);
+}
+
+
+/* ==================================================================
+ * Windows networking helpers
+ *
+ * KOReader's network stack is written against Linux facilities that do
+ * not exist here: /proc/net/route for the default gateway, raw ICMP
+ * sockets for ping (which need admin rights), /sys/class/net for radio
+ * and carrier state, and wpa_supplicant for SSID and association.
+ * The entry points below expose the equivalent Win32 APIs with the
+ * plain C calling convention the ffi.C proxy expects.
+ * ================================================================== */
+
+/* MinGW does not define the icmp_echo_reply success status. */
+#define S_IP_STATUS_SUCCESS 0
+
+/*
+ * Maps a POSIX-style interface name (the UTF-8 FriendlyName that
+ * shim_getifaddrs publishes) back to a Windows ifindex.  Returns 0 when
+ * the name is NULL, empty, or unknown.
+ */
+static unsigned int ifindex_by_name(const char *name)
+{
+    ULONG size = 15000, rc, attempt;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                  GAA_FLAG_SKIP_DNS_SERVER;
+    IP_ADAPTER_ADDRESSES *a = NULL, *p;
+    unsigned int idx = 0;
+
+    if (!name || !*name) return 0;
+    ensure_wsa();
+
+    /* Same grow loop shape as shim_getifaddrs: the call has to happen at
+     * least once, and ERROR_BUFFER_OVERFLOW (111) is not NO_ERROR (0). */
+    for (attempt = 0; attempt < 4; attempt++) {
+        a = (IP_ADAPTER_ADDRESSES *)malloc(size);
+        if (!a) return 0;
+        rc = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, a, &size);
+        if (rc == ERROR_SUCCESS) break;
+        free(a);
+        a = NULL;
+        if (rc == ERROR_BUFFER_OVERFLOW) {
+            size *= 2;
+            continue;
+        }
+        return 0;
+    }
+    if (!a) return 0;
+
+    for (p = a; p; p = p->Next) {
+        char buf[S_IFNAMSIZ];
+        adapter_name(p, buf, sizeof(buf));
+        if (strcmp(buf, name) == 0) { idx = p->IfIndex; break; }
+    }
+    free(a);
+    return idx;
+}
+
+/*
+ * Default gateway, read from the IP forwarding table instead of
+ * /proc/net/route.  Writes the dotted-quad into out and returns its
+ * length, or -1 when no default route exists.  When `interface` names a
+ * real adapter the search is restricted to it, which is what the Lua
+ * caller expects.
+ */
+int shim_get_default_route(const char *ifname, char *out, int outlen)
+{
+    MIB_IPFORWARD_TABLE2 *tbl = NULL;
+    unsigned int want_idx = ifindex_by_name(ifname);
+    ULONG i, best = 0;
+    int found = 0;
+    DWORD rc;
+
+    if (!out || outlen <= 0) { errno = S_EINVAL; return -1; }
+    out[0] = 0;
+
+    rc = GetIpForwardTable2(AF_INET, &tbl);
+    if (rc != NO_ERROR || !tbl) return -1;
+
+    for (i = 0; i < tbl->NumEntries; i++) {
+        const MIB_IPFORWARD_ROW2 *r = &tbl->Table[i];
+        if (r->DestinationPrefix.PrefixLength != 0) continue;
+        if (r->Loopback) continue;
+        if (r->NextHop.Ipv4.sin_family != AF_INET) continue;
+        if (r->NextHop.Ipv4.sin_addr.s_addr == 0) continue;
+        if (want_idx && r->InterfaceIndex != want_idx) continue;
+        if (!found || r->Metric < tbl->Table[best].Metric) {
+            best = i;
+            found = 1;
+        }
+    }
+
+    rc = (DWORD)-1;
+    if (found) {
+        const MIB_IPFORWARD_ROW2 *r = &tbl->Table[best];
+        if (inet_ntop(AF_INET, &r->NextHop.Ipv4.sin_addr, out,
+                      (socklen_t)outlen) != NULL) {
+            out[outlen - 1] = 0;
+            rc = (DWORD)strlen(out);
+        }
+    }
+    FreeMibTable(tbl);
+    return (int)rc;
+}
+
+/*
+ * ICMP echo via IcmpSendEcho2 -- works unprivileged, unlike the SOCK_RAW
+ * path in Device:ping4.  Returns 1 on a reply, 0 on timeout or no answer,
+ * and -1 when the ICMP subsystem itself could not be used (errno set);
+ * stores the round trip in *rtt_ms.
+ *
+ * The reply buffer has to hold an ICMP_ECHO_REPLY, the echoed payload and
+ * the original IP header.  Handing it a bare struct makes every send fail
+ * with IP_GENERAL_FAILURE (11050), which looks exactly like a dead host.
+ */
+int shim_icmp_ping(const char *ip, unsigned int timeout_ms, unsigned int *rtt_ms)
+{
+    HANDLE h;
+    S_in_addr dst;
+    union {
+        ICMP_ECHO_REPLY reply;
+        char buf[sizeof(ICMP_ECHO_REPLY) + 64 + 20];
+    } rb;
+    static const char payload[32] = "koreader-win32-ping";
+    DWORD ok, gle;
+
+    if (rtt_ms) *rtt_ms = 0;
+    if (!ip || !*ip) { errno = S_EINVAL; return -1; }
+    if (timeout_ms == 0) timeout_ms = 2000;
+    ensure_wsa();
+    if (inet_pton(AF_INET, ip, &dst) != 1) { errno = S_EINVAL; return -1; }
+
+    h = IcmpCreateFile();
+    if (h == INVALID_HANDLE_VALUE) { errno = (int)GetLastError(); return -1; }
+
+    memset(&rb, 0, sizeof(rb));
+    ok = IcmpSendEcho2(h, NULL, NULL, NULL, dst.a, (LPVOID)payload,
+                       (WORD)sizeof(payload), NULL, &rb.reply, sizeof(rb),
+                       timeout_ms);
+    gle = GetLastError();
+    IcmpCloseHandle(h);
+    if (ok != 0 && rb.reply.Status == S_IP_STATUS_SUCCESS) {
+        if (rtt_ms) *rtt_ms = rb.reply.RoundTripTime;
+        return 1;
+    }
+    /* Nothing answered, as opposed to the subsystem failing: report it as a
+     * plain timeout so callers can say "no gateway to ping" accurately. */
+    errno = (int)rb.reply.Status ? (int)rb.reply.Status : (int)gle;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wi-Fi radio / association via wlanapi                              */
+/* ------------------------------------------------------------------ */
+/*
+ * These helpers address the first 802.11 interface the OS reports that
+ * is not in the "not ready" state, which is the only sensible target on a
+ * desktop machine and matches the single-interface model KOReader uses.
+ * They return 0 on success and a Win32 error code otherwise, so the Lua
+ * side can log something useful.
+ */
+typedef struct {
+    HANDLE client;
+    GUID   guid;
+    int    opened;
+} wlan_session;
+
+static int wlan_open(wlan_session *s)
+{
+    DWORD ver = 0, rc;
+    PWLAN_INTERFACE_INFO_LIST list = NULL;
+    DWORD i;
+
+    memset(s, 0, sizeof(*s));
+    rc = WlanOpenHandle(1, NULL, &ver, &s->client);
+    if (rc != ERROR_SUCCESS) { memset(s, 0, sizeof(*s)); return (int)rc; }
+    s->opened = 1;
+
+    rc = WlanEnumInterfaces(s->client, NULL, &list);
+    if (rc != ERROR_SUCCESS || !list) {
+        if (list) WlanFreeMemory(list);
+        WlanCloseHandle(s->client, NULL);
+        memset(s, 0, sizeof(*s));
+        return rc ? (int)rc : (int)ERROR_NO_SUCH_DEVICE;
+    }
+    s->guid = list->InterfaceInfo[0].InterfaceGuid;
+    for (i = 0; i < list->dwNumberOfItems; i++) {
+        if (list->InterfaceInfo[i].isState != wlan_interface_state_not_ready) {
+            s->guid = list->InterfaceInfo[i].InterfaceGuid;
+            break;
+        }
+    }
+    WlanFreeMemory(list);
+    return 0;
+}
+
+static void wlan_close(wlan_session *s)
+{
+    if (s->opened && s->client) WlanCloseHandle(s->client, NULL);
+    memset(s, 0, sizeof(*s));
+}
+
+/*
+ * Queries one opcode into a caller-supplied POD of known size.  ppData is
+ * allocated by wlanapi, so it has to come back out of the API and be
+ * released with WlanFreeMemory rather than pointing at caller storage.
+ * Returns 0 on success.
+ */
+static int wlan_query(wlan_session *s, WLAN_INTF_OPCODE op, void *buf, DWORD size, DWORD *got)
+{
+    PVOID data = NULL;
+    DWORD len = 0, rc;
+
+    if (got) *got = 0;
+    rc = WlanQueryInterface(s->client, &s->guid, op, NULL, &len, &data, NULL);
+    if (rc != ERROR_SUCCESS || !data) return (int)(rc ? rc : ERROR_GEN_FAILURE);
+    if (len > size) len = size;
+    memcpy(buf, data, len);
+    WlanFreeMemory(data);
+    /* Callers must be able to tell a short read from an exact one: the
+     * radio_state opcode silently handed back a 772 byte WLAN_RADIO_STATE
+     * where a 4 byte DOT11_RADIO_STATE was expected. */
+    if (got) *got = len;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wi-Fi radio control via WinRT Windows.Devices.Radios                */
+/* ------------------------------------------------------------------ */
+/*
+ * wlanapi cannot switch the radio on current drivers: WlanSetInterface with
+ * wlan_intf_opcode_radio_state returns ERROR_INVALID_PARAMETER for every
+ * payload size, even though the matching query succeeds.  The WinRT radio
+ * API does work from an unprivileged desktop process, so the toggle goes
+ * through it.  MinGW's IRadio declarations are wrong in places (get_State
+ * takes a RadioState**), so methods are called by vtable index instead of
+ * through the generated prototypes.
+ */
+#define IU_VT_QI             0
+#define IU_VT_RELEASE        2
+#define RADIO_VT_SET_STATE   6   /* IRadio::SetStateAsync            */
+#define RADIO_VT_GET_STATE   9   /* IRadio::get_State                */
+#define RADIO_VT_GET_NAME   10   /* IRadio::get_Name                 */
+#define RADIO_VT_GET_KIND   11   /* IRadio::get_Kind                 */
+#define VVIEW_VT_GET_AT      6   /* IVectorView<T>::GetAt            */
+#define VVIEW_VT_GET_SIZE    7   /* IVectorView<T>::get_Size         */
+#define AOP_VT_GET_RESULTS   8   /* IAsyncOperation<T>::GetResults   */
+#define AINFO_VT_GET_STATUS  7   /* IAsyncInfo::get_Status           */
+
+/* AsyncStatus, spelled out because MinGW's enumerators are unprefixed. */
+#define ASYNC_STARTED   0
+#define ASYNC_COMPLETED 1
+
+typedef HRESULT (STDMETHODCALLTYPE *vt_int_getter)(void *, int *);
+typedef HRESULT (STDMETHODCALLTYPE *vt_u32_getter)(void *, unsigned int *);
+typedef HRESULT (STDMETHODCALLTYPE *vt_hstr_getter)(void *, HSTRING *);
+typedef HRESULT (STDMETHODCALLTYPE *vt_set_state)(void *, int, void **);
+typedef HRESULT (STDMETHODCALLTYPE *vt_get_at)(void *, unsigned int, void **);
+typedef HRESULT (STDMETHODCALLTYPE *vt_results_int)(void *, int *);
+typedef HRESULT (STDMETHODCALLTYPE *vt_results_obj)(void *, void **);
+typedef HRESULT (STDMETHODCALLTYPE *vt_release)(void *);
+typedef HRESULT (STDMETHODCALLTYPE *vt_query)(void *, REFIID, void **);
+
+static inline void **vtbl_of(void *obj)
+{
+    return *(void ***)obj;
+}
+#define VT_SLOT(obj, i) (vtbl_of(obj)[i])
+
+static void radios_release(void *obj)
+{
+    if (obj) ((vt_release)VT_SLOT(obj, IU_VT_RELEASE))(obj);
+}
+
+/*
+ * Polls an IAsyncOperation until it leaves the Started state and returns the
+ * AsyncStatus, or -1.  The operation must not be closed here: calling
+ * GetResults afterwards fails with E_UNEXPECTED.
+ */
+static int radios_wait(void *op)
+{
+    IAsyncInfo *info = NULL;
+    void **ivtbl;
+    HRESULT hr;
+    int status = -1, i;
+
+    if (!op) return -1;
+    hr = ((vt_query)VT_SLOT(op, IU_VT_QI))(op, &IID_IAsyncInfo, (void **)&info);
+    if (FAILED(hr) || !info) return -1;
+    ivtbl = vtbl_of(info);
+    for (i = 0; i < 200; i++) {
+        hr = ((vt_int_getter)ivtbl[AINFO_VT_GET_STATUS])(info, &status);
+        if (FAILED(hr) || status != ASYNC_STARTED) break;
+        Sleep(50);
+    }
+    radios_release(info);
+    return status;
+}
+
+static CRITICAL_SECTION radios_cs;
+static LONG radios_cs_ready = 0;
+static void *radios_statics;          /* IRadioStatics*, lives for the process */
+static int radios_statics_failed;
+static int radios_access = -1;        /* RadioAccessStatus of the factory */
+
+static void radios_lock(void)
+{
+    if (InterlockedCompareExchange(&radios_cs_ready, 1, 0) == 0)
+        InitializeCriticalSection(&radios_cs);
+    EnterCriticalSection(&radios_cs);
+}
+
+static void radios_unlock(void) { LeaveCriticalSection(&radios_cs); }
+
+/*
+ * Cached IRadioStatics factory, or NULL when WinRT is unavailable (no
+ * runtime, blocked by policy, ...).  RoInitialize returning
+ * RPC_E_CHANGED_MODE only means the host process already picked another
+ * apartment model, which is fine -- but then we must not uninitialise it.
+ */
+static void *radios_factory(void)
+{
+    __x_ABI_CWindows_CDevices_CRadios_CIRadioStatics *st = NULL;
+    __FIAsyncOperation_1_RadioAccessStatus *aop = NULL;
+    HSTRING cls = NULL;
+    HRESULT hr;
+
+    radios_lock();
+    if (radios_statics || radios_statics_failed) {
+        void *cached = radios_statics;
+        radios_unlock();
+        return cached;
+    }
+
+    hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (hr != S_OK && hr != RPC_E_CHANGED_MODE) {
+        radios_statics_failed = 1;
+        radios_unlock();
+        return NULL;
+    }
+
+    hr = WindowsCreateString(RuntimeClass_Windows_Devices_Radios_Radio,
+                             (UINT32)wcslen(RuntimeClass_Windows_Devices_Radios_Radio), &cls);
+    if (SUCCEEDED(hr)) {
+        hr = RoGetActivationFactory(cls, &IID___x_ABI_CWindows_CDevices_CRadios_CIRadioStatics,
+                                    (void **)&st);
+    }
+    if (cls) WindowsDeleteString(cls);
+    if (FAILED(hr) || !st) {
+        radios_statics_failed = 1;
+        radios_unlock();
+        return NULL;
+    }
+
+    /* Grant is per-process and remembered by the OS, so ask exactly once. */
+    hr = st->lpVtbl->RequestAccessAsync(st, &aop);
+    if (SUCCEEDED(hr) && aop) {
+        int acc = -1;
+        if (radios_wait(aop) == ASYNC_COMPLETED &&
+            ((vt_results_int)VT_SLOT(aop, AOP_VT_GET_RESULTS))(aop, &acc) == S_OK) {
+            radios_access = acc;
+        }
+        radios_release(aop);
+    }
+
+    radios_statics = st;
+    radios_unlock();
+    return st;
+}
+
+/*
+ * A fresh IRadio* for the Wi-Fi adapter, or NULL.  Matched on RadioKind
+ * because adapter names are host specific.  The pointer is deliberately not
+ * cached: it goes stale as soon as the device is disabled or unplugged.
+ * Caller releases it.
+ */
+static void *radios_wifi(void)
+{
+    __x_ABI_CWindows_CDevices_CRadios_CIRadioStatics *st;
+    __FIAsyncOperation_1___FIVectorView_1_Windows__CDevices__CRadios__CRadio *vop = NULL;
+    void *list = NULL, *found = NULL, *radio = NULL;
+    unsigned int n = 0, i;
+    HRESULT hr;
+
+    st = (__x_ABI_CWindows_CDevices_CRadios_CIRadioStatics *)radios_factory();
+    if (!st) return NULL;
+
+    hr = st->lpVtbl->GetRadiosAsync(st, &vop);
+    if (FAILED(hr) || !vop) return NULL;
+    if (radios_wait(vop) != ASYNC_COMPLETED ||
+        ((vt_results_obj)VT_SLOT(vop, AOP_VT_GET_RESULTS))(vop, &list) != S_OK || !list) {
+        radios_release(vop);
+        return NULL;
+    }
+    radios_release(vop);
+
+    ((vt_u32_getter)VT_SLOT(list, VVIEW_VT_GET_SIZE))(list, &n);
+    for (i = 0; i < n; i++) {
+        int kind = -1;
+
+        hr = ((vt_get_at)VT_SLOT(list, VVIEW_VT_GET_AT))(list, i, &radio);
+        if (FAILED(hr) || !radio) continue;
+        ((vt_int_getter)VT_SLOT(radio, RADIO_VT_GET_KIND))(radio, &kind);
+        if (kind == RadioKind_WiFi) {
+            found = radio;
+            radio = NULL;
+            break;
+        }
+        radios_release(radio);
+        radio = NULL;
+    }
+    radios_release(list);
+    return found;
+}
+
+/*
+ * WinRT radio state as RadioState_*, or -1 when unknown.
+ */
+static int radios_state(void)
+{
+    void *radio = radios_wifi();
+    int state = -1;
+
+    if (!radio) return -1;
+    if (((vt_int_getter)VT_SLOT(radio, RADIO_VT_GET_STATE))(radio, &state) != S_OK)
+        state = -1;
+    radios_release(radio);
+    return state;
+}
+
+/*
+ * Turns the radio on or off.  Returns 0 on success, ERROR_ACCESS_DENIED when
+ * the user or the system refused the grant, and a Win32/COM style code
+ * otherwise.
+ */
+static int radios_set(int on)
+{
+    void *radio = radios_wifi();
+    void *op = NULL;
+    int access = -1, status, hr;
+
+    if (!radio) return ERROR_DEVICE_UNREACHABLE;
+    hr = (int)((vt_set_state)VT_SLOT(radio, RADIO_VT_SET_STATE))(
+        radio, on ? RadioState_On : RadioState_Off, &op);
+    if (FAILED(hr) || !op) {
+        radios_release(radio);
+        return hr ? (int)(hr & 0xffff) : ERROR_GEN_FAILURE;
+    }
+    status = radios_wait(op);
+    if (status == ASYNC_COMPLETED) {
+        ((vt_results_int)VT_SLOT(op, AOP_VT_GET_RESULTS))(op, &access);
+    }
+    radios_release(op);
+    radios_release(radio);
+
+    if (status != ASYNC_COMPLETED) return ERROR_GEN_FAILURE;
+    if (access == RadioAccessStatus_Allowed) return 0;
+    if (access == RadioAccessStatus_DeniedByUser || access == RadioAccessStatus_DeniedBySystem)
+        return ERROR_ACCESS_DENIED;
+    return ERROR_GEN_FAILURE;
+}
+
+/*
+ * 1 when the radio can actually be toggled from here, 0 when it cannot (no
+ * WinRT, no Wi-Fi radio, or the grant was refused).  The Lua backend uses
+ * this to decide between flipping the radio and opening the OS panel.
+ */
+int shim_wlan_radio_control(void)
+{
+    if (!radios_factory()) return 0;
+    if (radios_access != -1 && radios_access != RadioAccessStatus_Allowed) return 0;
+    return radios_wifi() ? 1 : 0;
+}
+
+/*
+ * Opens the Windows Wi-Fi settings page.  Fallback for the case where the
+ * radio cannot be driven programmatically: the user still gets one tap to the
+ * real switch.  Returns 1 when the shell accepted the request.
+ */
+int shim_open_wifi_settings(void)
+{
+    HINSTANCE h;
+
+    h = ShellExecuteW(NULL, L"open", L"ms-settings:network-wifi", NULL, NULL, SW_SHOWNORMAL);
+    return ((INT_PTR)h > 32) ? 1 : 0;
+}
+
+/*
+ * Radio state.  Returns 1 = on, 0 = off, -1 = unavailable or error.
+ *
+ * WinRT is the authoritative source: the wlanapi opcode answers with a
+ * WLAN_RADIO_STATE struct rather than the DOT11_RADIO_STATE scalar the
+ * opcode's documentation suggests, and its per-PHY software state is not
+ * always what the user perceives.  The struct read stays as a fallback for
+ * hosts where WinRT is unavailable.
+ */
+int shim_wlan_is_on(const char *ifname)
+{
+    wlan_session s;
+    WLAN_RADIO_STATE rs;
+    DOT11_RADIO_STATE radio = dot11_radio_state_unknown;
+    DWORD got = 0;
+    int state = -1, winrt;
+
+    (void)ifname;
+    winrt = radios_state();
+    if (winrt == RadioState_On) return 1;
+    if (winrt == RadioState_Off || winrt == RadioState_Disabled) return 0;
+
+    if (wlan_open(&s) != 0) return -1;
+    if (wlan_query(&s, wlan_intf_opcode_radio_state, &rs, sizeof(rs), &got) == 0 &&
+        got == sizeof(rs) && rs.dwNumberOfPhys > 0) {
+        radio = rs.PhyRadioState[0].dot11SoftwareRadioState;
+    } else if (wlan_query(&s, wlan_intf_opcode_radio_state, &radio, sizeof(radio), &got) != 0 ||
+               got != sizeof(radio)) {
+        radio = dot11_radio_state_unknown;
+    }
+    wlan_close(&s);
+
+    if (radio == dot11_radio_state_on) state = 1;
+    else if (radio == dot11_radio_state_off) state = 0;
+    return state;
+}
+
+/*
+ * Sets the 802.11 radio.  Returns 0 on success and a Win32 error code
+ * otherwise.  Goes through WinRT because WlanSetInterface refuses the radio
+ * opcode on current drivers; wlanapi is only tried when the radio cannot be
+ * found through the runtime at all.
+ */
+int shim_wlan_set_radio(const char *ifname, int on)
+{
+    wlan_session s;
+    DOT11_RADIO_STATE radio;
+    DWORD got = 0;
+    int rc;
+
+    (void)ifname;
+    rc = radios_set(on);
+    if (rc == 0) return 0;
+    if (rc != ERROR_DEVICE_UNREACHABLE) return rc;
+
+    /* No WinRT: last resort, the documented wlanapi path. */
+    if (wlan_open(&s) != 0) return rc;
+    radio = on ? dot11_radio_state_on : dot11_radio_state_off;
+    rc = (int)WlanSetInterface(s.client, &s.guid, wlan_intf_opcode_radio_state,
+                               sizeof(radio), (PVOID)&radio, NULL);
+    if (rc == 0) {
+        WLAN_RADIO_STATE rs;
+
+        if (wlan_query(&s, wlan_intf_opcode_radio_state, &rs, sizeof(rs), &got) == 0 &&
+            got == sizeof(rs) && rs.dwNumberOfPhys > 0) {
+            rc = (rs.PhyRadioState[0].dot11SoftwareRadioState == radio) ? 0 : ERROR_GEN_FAILURE;
+        }
+    }
+    wlan_close(&s);
+    return rc;
+}
+
+/*
+ * Association state: 1 when connected, 0 otherwise, -1 on error.
+ */
+int shim_wlan_is_connected(const char *ifname)
+{
+    wlan_session s;
+    WLAN_INTERFACE_STATE st = wlan_interface_state_not_ready;
+    DWORD got = 0;
+    int connected = -1;
+
+    (void)ifname;
+    if (wlan_open(&s) != 0) return -1;
+    if (wlan_query(&s, wlan_intf_opcode_interface_state, &st, sizeof(st), &got) == 0 &&
+        got == sizeof(st)) {
+        connected = (st == wlan_interface_state_connected) ? 1 : 0;
+    }
+    wlan_close(&s);
+    return connected;
+}
+
+/*
+ * SSID of the current association, copied into out as UTF-8.  Returns its
+ * length, 0 for an empty SSID, -1 when unavailable.
+ *
+ * WlanQueryInterface(wlan_intf_opcode_current_connection) answers
+ * ERROR_ACCESS_DENIED for a non-elevated process on some hosts, so the
+ * available-network list is used as a fallback: exactly one entry carries
+ * WLAN_AVAILABLE_NETWORK_CONNECTED while associated.
+ */
+static int wlan_copy_ssid(const unsigned char *ssid, DWORD len, char *out, int outlen)
+{
+    int ulen = (int)len;
+
+    if (ulen < 0) ulen = 0;
+    if (ulen > DOT11_SSID_MAX_LENGTH) ulen = DOT11_SSID_MAX_LENGTH;
+    if (ulen > outlen - 1) ulen = outlen - 1;
+    memcpy(out, ssid, (size_t)ulen);
+    out[ulen] = 0;
+    return ulen;
+}
+
+static int wlan_ssid_from_available(wlan_session *s, char *out, int outlen)
+{
+    PWLAN_AVAILABLE_NETWORK_LIST list = NULL;
+    int n = -1, i;
+
+    if (WlanGetAvailableNetworkList(s->client, &s->guid, 0, NULL, &list) != ERROR_SUCCESS || !list)
+        return -1;
+    for (i = 0; i < (int)list->dwNumberOfItems; i++) {
+        PWLAN_AVAILABLE_NETWORK net = &list->Network[i];
+
+        if (!(net->dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED)) continue;
+        n = wlan_copy_ssid(net->dot11Ssid.ucSSID, net->dot11Ssid.uSSIDLength, out, outlen);
+        break;
+    }
+    WlanFreeMemory(list);
+    return n;
+}
+
+/*
+ * Last resort: the Network List Manager reports the profile of the connected
+ * network under its friendly name.  Both WlanQueryInterface(current_connection)
+ * and WlanGetAvailableNetworkList answer ERROR_ACCESS_DENIED unless the process
+ * is elevated *and* Windows location services are on, while NLM answers for any
+ * interactive user, so this is what actually yields an SSID on a stock desktop.
+ * The network is matched to our radio by comparing INetworkConnection's adapter
+ * GUID against the WLAN interface GUID.  Returns the copied length or -1.
+ */
+static int wlan_guid_eq(const GUID *a, const GUID *b)
+{
+    return memcmp(a, b, sizeof(GUID)) == 0;
+}
+
+static int wlan_ssid_from_nlm(const GUID *adapter, char *out, int outlen)
+{
+    INetworkListManager *nlm = NULL;
+    IEnumNetworks *networks = NULL;
+    HRESULT hr;
+    int n = -1, co_started = 0;
+
+    if (!adapter) return -1;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        co_started = 1;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        return -1;
+    }
+
+    hr = CoCreateInstance(&CLSID_NetworkListManager, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_INetworkListManager, (void **)&nlm);
+    if (FAILED(hr) || !nlm) goto done;
+
+    hr = nlm->lpVtbl->GetNetworks(nlm, NLM_ENUM_NETWORK_CONNECTED, &networks);
+    if (FAILED(hr) || !networks) goto done;
+
+    for (;;) {
+        INetwork *net = NULL;
+        IEnumNetworkConnections *conns = NULL;
+        ULONG fetched = 0;
+        int matched = 0;
+
+        if (FAILED(networks->lpVtbl->Next(networks, 1, &net, &fetched)) || !fetched || !net)
+            break;
+        if (SUCCEEDED(net->lpVtbl->GetNetworkConnections(net, &conns)) && conns) {
+            for (;;) {
+                INetworkConnection *conn = NULL;
+                GUID id;
+
+                fetched = 0;
+                if (FAILED(conns->lpVtbl->Next(conns, 1, &conn, &fetched)) || !fetched || !conn)
+                    break;
+                if (SUCCEEDED(conn->lpVtbl->GetAdapterId(conn, &id)) && wlan_guid_eq(&id, adapter))
+                    matched = 1;
+                conn->lpVtbl->Release(conn);
+                if (matched) break;
+            }
+            conns->lpVtbl->Release(conns);
+        }
+        if (matched) {
+            BSTR name = NULL;
+
+            if (SUCCEEDED(net->lpVtbl->GetName(net, &name)) && name) {
+                int used = WideCharToMultiByte(CP_UTF8, 0, name, -1, out, outlen, NULL, NULL);
+
+                if (used > 0) n = (int)strlen(out);
+                SysFreeString(name);
+            }
+            net->lpVtbl->Release(net);
+            break;
+        }
+        net->lpVtbl->Release(net);
+    }
+    networks->lpVtbl->Release(networks);
+done:
+    if (nlm) nlm->lpVtbl->Release(nlm);
+    if (co_started) CoUninitialize();
+    return n;
+}
+
+int shim_wlan_ssid(const char *ifname, char *out, int outlen)
+{
+    wlan_session s;
+    WLAN_CONNECTION_ATTRIBUTES ca;
+    DWORD got = 0;
+    int n = -1;
+
+    if (!out || outlen <= 0) return -1;
+    out[0] = 0;
+    (void)ifname;
+    if (wlan_open(&s) != 0) return -1;
+
+    memset(&ca, 0, sizeof(ca));
+    if (wlan_query(&s, wlan_intf_opcode_current_connection, &ca, sizeof(ca), &got) == 0 &&
+        got == sizeof(ca) && ca.isState == wlan_interface_state_connected) {
+        DOT11_SSID *ssid = &ca.wlanAssociationAttributes.dot11Ssid;
+        n = wlan_copy_ssid(ssid->ucSSID, ssid->uSSIDLength, out, outlen);
+    } else {
+        n = wlan_ssid_from_available(&s, out, outlen);
+        if (n < 0) n = wlan_ssid_from_nlm(&s.guid, out, outlen);
+    }
+    wlan_close(&s);
+    return n;
+}
+
+/*
+ * Drop the current association.  0 on success.
+ */
+int shim_wlan_disconnect(const char *ifname)
+{
+    wlan_session s;
+    DWORD rc;
+
+    (void)ifname;
+    rc = (DWORD)wlan_open(&s);
+    if (rc != 0) return (int)rc;
+    rc = WlanDisconnect(s.client, &s.guid, NULL);
+    wlan_close(&s);
+    return (int)rc;
+}
+
+/*
+ * Reconnect using the first saved Windows profile.  KOReader's "turn wifi
+ * on" is a radio toggle, so there is no SSID/password to pass here;
+ * relying on the OS profile list is the closest equivalent to the
+ * existing Kindle backends.  Returns 0 on success, -1 when there is no
+ * profile to reuse.
+ */
+int shim_wlan_reconnect(const char *ifname)
+{
+    wlan_session s;
+    WLAN_CONNECTION_PARAMETERS cp;
+    PWLAN_PROFILE_INFO_LIST plist = NULL;
+    WCHAR first_profile[WLAN_MAX_NAME_LENGTH + 1];
+    DWORD rc, i;
+    int have = 0;
+
+    (void)ifname;
+    rc = (DWORD)wlan_open(&s);
+    if (rc != 0) return (int)rc;
+
+    rc = WlanGetProfileList(s.client, &s.guid, NULL, &plist);
+    if (rc == ERROR_SUCCESS && plist) {
+        for (i = 0; i < plist->dwNumberOfItems; i++) {
+            const WLAN_PROFILE_INFO *pi = &plist->ProfileInfo[i];
+            SIZE_T len = lstrlenW(pi->strProfileName);
+            if (len > 0 && len <= WLAN_MAX_NAME_LENGTH) {
+                memcpy(first_profile, pi->strProfileName, len * sizeof(WCHAR));
+                first_profile[len] = 0;
+                have = 1;
+                break;
+            }
+        }
+        WlanFreeMemory(plist);
+    }
+    if (!have) {
+        wlan_close(&s);
+        return -1;
+    }
+
+    memset(&cp, 0, sizeof(cp));
+    cp.wlanConnectionMode = wlan_connection_mode_profile;
+    cp.strProfile = first_profile;
+    cp.dot11BssType = dot11_BSS_type_infrastructure;
+    cp.dwFlags = 0;
+    rc = WlanConnect(s.client, &s.guid, &cp, NULL);
+    wlan_close(&s);
+    return (int)rc;
+}
+
+/*
+ * Name of the Wi-Fi adapter, as UTF-8 in out; returns its length or -1.
+ * Device:getNetworkInterfaceName needs this before any interface
+ * enumeration has happened.
+ */
+int shim_wlan_interface_name(char *out, int outlen)
+{
+    ULONG size = 15000, rc, attempt;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                  GAA_FLAG_SKIP_DNS_SERVER;
+    IP_ADAPTER_ADDRESSES *a = NULL, *p;
+    int n = -1;
+
+    if (!out || outlen <= 0) { errno = S_EINVAL; return -1; }
+    out[0] = 0;
+    ensure_wsa();
+
+    for (attempt = 0; attempt < 4; attempt++) {
+        a = (IP_ADAPTER_ADDRESSES *)malloc(size);
+        if (!a) return -1;
+        rc = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, a, &size);
+        if (rc == ERROR_SUCCESS) break;
+        free(a);
+        a = NULL;
+        if (rc == ERROR_BUFFER_OVERFLOW) {
+            size *= 2;
+            continue;
+        }
+        return -1;
+    }
+    if (!a) return -1;
+
+    /* Prefer an operating 802.11 adapter, then any 802.11 adapter. */
+    for (p = a; p; p = p->Next) {
+        char buf[S_IFNAMSIZ];
+        if (p->IfType != IF_TYPE_IEEE80211) continue;
+        if (p->OperStatus == IfOperStatusDown && n >= 0) continue;
+        adapter_name(p, buf, sizeof(buf));
+        if (!buf[0]) continue;
+        strncpy(out, buf, (size_t)outlen - 1);
+        out[outlen - 1] = 0;
+        n = (int)strlen(out);
+        if (p->OperStatus != IfOperStatusDown) break;
+    }
+    free(a);
+    return n;
 }
