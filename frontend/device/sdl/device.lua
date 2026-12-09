@@ -597,24 +597,6 @@ function Win32:initNetworkManager(NetworkMgr)
         return true
     end
 
-    -- The stock implementation only asks for `dns.msftncsi.com`, and that record is
-    -- frequently refused by consumer routers and by DNS filters that do not whitelist
-    -- Microsoft's NCSI domain (this host's resolver answers "Nonauthoritative host not
-    -- found"). NetworkMgr:isOnline() then reports offline on a perfectly working link,
-    -- and every download starts by prompting the user to turn Wi-Fi on. Probe a few
-    -- unrelated hosts instead: one answer is enough to prove resolution works.
-    function NetworkMgr:canResolveHostnames()
-        local socket = require("socket")
-
-        for _, host in ipairs({ "dns.msftncsi.com", "koreader.rocks", "www.google.com", "www.microsoft.com" }) do
-            if socket.dns.toip(host) then
-                return true
-            end
-        end
-
-        return false
-    end
-
     -- Stand-in for the wpa_supplicant query NetworkMgr:connectivityCheck uses to track
     -- which network the current lease belongs to.
     function NetworkMgr:getCurrentNetwork()
