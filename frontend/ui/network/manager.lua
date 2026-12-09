@@ -345,13 +345,24 @@ function NetworkMgr:hasDefaultRoute()
     return ret ~= nil
 end
 
+-- NOTE: dns.msftncsi.com used to be the sole probe host here. Microsoft retired it
+-- (it now answers NXDOMAIN on resolvers reachable from much of the Internet), which
+-- made every single consumer of this probe silently report "offline". Probe a small
+-- list of stable, connectivity-check friendly hosts instead; any hit is enough.
+local ONLINE_PROBE_HOSTS = {
+    "www.msftconnecttest.com",  -- Microsoft's NCSI replacement
+    "clients3.google.com",      -- Google's 204 probe host
+    "ota.koreader.rocks",       -- our own, last resort
+}
+
 function NetworkMgr:canResolveHostnames()
     local socket = require("socket")
-    -- Microsoft uses `dns.msftncsi.com` for Windows, see
-    -- <https://technet.microsoft.com/en-us/library/ee126135#BKMK_How> for
-    -- more information. They also check whether <http://www.msftncsi.com/ncsi.txt>
-    -- returns `Microsoft NCSI`.
-    return socket.dns.toip("dns.msftncsi.com") ~= nil
+    for _, host in ipairs(ONLINE_PROBE_HOSTS) do
+        if socket.dns.toip(host) ~= nil then
+            return true
+        end
+    end
+    return false
 end
 
 -- Wrappers around turnOnWifi & turnOffWifi with proper Event signaling
@@ -638,13 +649,38 @@ function NetworkMgr:afterWifiAction(callback)
     end
 end
 
+-- How long a successful/failed isOnline() verdict is trusted, in seconds.
+-- Every runWhenOnline / willRerunWhenOnline / isOnline gate used to do a fresh
+-- blocking DNS lookup on the spot, which is both slow and pointless at this granularity.
+local ONLINE_CHECK_TTL_S = 45
+
 function NetworkMgr:isOnline()
     -- For the same reasons as isWifiOn and isConnected above, bypass this on !hasWifiToggle platforms.
     if not Device:hasWifiToggle() then
         return true
     end
 
-    return self:canResolveHostnames()
+    -- TTL cache: this is polled from a lot of silent gates, so don't re-probe more than
+    -- once per window. Any connectivity event (NetworkConnected/Disconnected) invalidates it.
+    local now = os.time()
+    if self._is_online_cache and (now - self._is_online_cache.at) < ONLINE_CHECK_TTL_S then
+        return self._is_online_cache.online
+    end
+
+    -- The (DNS-free, cheap) default-route check is the primary signal: if we have a route
+    -- to the Internet, anything that actually opens sockets will consider us online. The
+    -- hostname probe is only consulted as a confirmation/fallback when no route was found.
+    local online = self:hasDefaultRoute()
+    if not online then
+        online = self:canResolveHostnames()
+    end
+    self._is_online_cache = { at = now, online = online }
+    return online
+end
+
+-- Invalidate the isOnline() TTL cache (called from connectivity events).
+function NetworkMgr:invalidateOnlineCache()
+    self._is_online_cache = nil
 end
 
 -- Update our cached network status
