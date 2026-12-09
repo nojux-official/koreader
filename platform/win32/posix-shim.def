@@ -114,3 +114,8 @@ EXPORTS
     koreader_wlan_interface_name = shim_wlan_interface_name
     koreader_wlan_radio_control = shim_wlan_radio_control
     koreader_open_wifi_settings = shim_open_wifi_settings
+    ; win32-only WMI backlight helpers (no POSIX name to collide with)
+    koreader_wmi_brightness_probe = shim_wmi_brightness_probe
+    koreader_wmi_brightness_info  = shim_wmi_brightness_info
+    koreader_wmi_brightness_set   = shim_wmi_brightness_set
+    koreader_wmi_brightness_last_error = shim_wmi_brightness_last_error

@@ -32,6 +32,7 @@
 #include "windows.devices.radios.h"
 #include <ole2.h>
 #include <oleauto.h>
+#include <wbemcli.h>
 #include <netlistmgr.h>
 #include <nldef.h>
 #include <io.h>
@@ -2210,4 +2211,454 @@ int shim_wlan_interface_name(char *out, int outlen)
     }
     free(a);
     return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* Monitor backlight via WMI (Root\wmi)                                */
+/* ------------------------------------------------------------------ */
+/*
+ * A laptop's internal panel is a WmiMonitorBrightness instance: it
+ * exposes CurrentBrightness and the discrete Levels[] array the panel
+ * steps through, and the companion WmiMonitorBrightnessMethods class
+ * carries WmiSetBrightness(Timeout, Brightness).  State and method are
+ * separate WMI objects sharing their InstanceName, so the two are
+ * matched on that property (provider enumeration order is not stable).
+ *
+ * All entry points run on the single Lua thread, so the cached
+ * IWbemServices never crosses a thread or apartment boundary.  COM is
+ * initialised as the host process pleases: SDL may already have picked
+ * an apartment, which is why CoInitializeEx tolerates
+ * RPC_E_CHANGED_MODE / RPC_E_TOO_LATE instead of failing on them.
+ *
+ * CoSetProxyBlanket is not optional here: without an explicit proxy
+ * blanket on the cached IWbemServices, every semi-sync query on this
+ * machine returns an empty enumerator (S_FALSE from Next) in
+ * Root\wmi and in Root\cimv2 alike, even though ConnectServer and
+ * ExecQuery report S_OK.  .NET's WMI stack sets the blanket
+ * implicitly; a raw C client must do it itself.
+ *
+ * Return convention follows the koreader_* net helpers: 0 on success,
+ * -1 on failure, with the HRESULT available through the last_error
+ * entry point.  probe() is the exception: it returns the number of
+ * WmiMonitorBrightness instances, 0 when Root\wmi has none (desktop PC
+ * without a WMI brightness provider) and -1 on COM/WMI errors.
+ */
+
+#define WMI_MAX_LEVELS   1024
+#define WMI_MAX_MONITORS 8
+
+static CRITICAL_SECTION wmi_cs;
+static LONG wmi_cs_ready = 0;
+static IWbemServices *wmi_services;
+static HRESULT wmi_last_hr = E_UNEXPECTED;
+static int wmi_unsupported;
+static int wmi_sec_done;
+
+static void wmi_lock(void)
+{
+    if (InterlockedCompareExchange(&wmi_cs_ready, 1, 0) == 0)
+        InitializeCriticalSection(&wmi_cs);
+    EnterCriticalSection(&wmi_cs);
+}
+
+static void wmi_unlock(void) { LeaveCriticalSection(&wmi_cs); }
+
+static void wmi_drop_services(void)
+{
+    if (wmi_services) {
+        wmi_services->lpVtbl->Release(wmi_services);
+        wmi_services = NULL;
+    }
+}
+
+static HRESULT wmi_ensure_connected(void)
+{
+    IWbemLocator *loc = NULL;
+    HRESULT hr;
+
+    if (wmi_services) return S_OK;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE && hr != RPC_E_TOO_LATE)
+        return hr;
+    /* S_FALSE, RPC_E_CHANGED_MODE and RPC_E_TOO_LATE all mean the process
+     * already owns a COM apartment; single-threaded callers can use it as
+     * is, and we must not uninitialise someone else's. */
+    if (!wmi_sec_done) {
+        /* Best effort: some hosts reject CoInitializeSecurity outright
+         * (e.g. RPC_E_TOO_LATE when the CLR is loaded); the proxy blanket
+         * below is what actually gates result delivery. */
+        CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_IMP_LEVEL_IMPERSONATE,
+                             RPC_C_AUTHN_LEVEL_CONNECT, NULL, EOAC_NONE, 0);
+        wmi_sec_done = 1;
+    }
+    hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWbemLocator, (void **)&loc);
+    if (FAILED(hr)) return hr;
+    hr = loc->lpVtbl->ConnectServer(loc, (BSTR)L"Root\\wmi", NULL, NULL, NULL,
+                                    0, NULL, NULL, &wmi_services);
+    loc->lpVtbl->Release(loc);
+    if (SUCCEEDED(hr)) {
+        hr = CoSetProxyBlanket((IUnknown *)wmi_services, RPC_C_AUTHN_WINNT,
+                               RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL,
+                               RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
+        if (FAILED(hr)) wmi_drop_services();
+    }
+    if (FAILED(hr)) wmi_drop_services();
+    if (FAILED(hr)) wmi_last_hr = hr;
+    return hr;
+}
+
+static HRESULT wmi_query(IEnumWbemClassObject **penum, const wchar_t *wql)
+{
+    HRESULT hr = wmi_ensure_connected();
+    if (SUCCEEDED(hr)) {
+        hr = wmi_services->lpVtbl->ExecQuery(wmi_services, (BSTR)L"WQL", (BSTR)wql,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                NULL, penum);
+        if (FAILED(hr)) wmi_drop_services();
+    }
+    if (FAILED(hr)) wmi_last_hr = hr;
+    return hr;
+}
+
+/* 1 on a fresh instance, 0 at end of enumeration, -1 on error. */
+static int wmi_enum_next(IEnumWbemClassObject *en, IWbemClassObject **obj)
+{
+    ULONG got = 0;
+    HRESULT hr = en->lpVtbl->Next(en, WBEM_INFINITE, 1, obj, &got);
+
+    if (hr == S_FALSE || !got) {
+        *obj = NULL;
+        return 0;
+    }
+    if (FAILED(hr)) {
+        *obj = NULL;
+        wmi_last_hr = hr;
+        return -1;
+    }
+    return 1;
+}
+
+/* The n-th instance of the enumeration, or NULL when it holds fewer. */
+static IWbemClassObject *wmi_nth(IEnumWbemClassObject *en, int n)
+{
+    IWbemClassObject *o = NULL;
+
+    for (int i = 0; i <= n; i++) {
+        int r = wmi_enum_next(en, &o);
+        if (r != 1) return NULL;
+        if (i < n) {
+            o->lpVtbl->Release(o);
+            o = NULL;
+        }
+    }
+    return o;
+}
+
+static int wmi_variant_to_int(const VARIANT *v, int *out)
+{
+    switch (v->vt & VT_TYPEMASK) {
+    case VT_I1:  *out = (char)v->cVal;      break;
+    case VT_I2:  *out = v->iVal;            break;
+    case VT_I4:  *out = v->lVal;            break;
+    case VT_UI1: *out = v->bVal;            break;
+    case VT_UI2: *out = v->uiVal;           break;
+    case VT_UI4: *out = (int)v->ulVal;      break;
+    case VT_R4:  *out = (int)v->fltVal;     break;
+    case VT_R8:  *out = (int)v->dblVal;     break;
+    default: return -1;
+    }
+    return 0;
+}
+
+static int wmi_get_int(IWbemClassObject *obj, const wchar_t *name, int *out)
+{
+    VARIANT v;
+    HRESULT hr;
+
+    VariantInit(&v);
+    hr = obj->lpVtbl->Get(obj, (BSTR)name, 0, &v, NULL, NULL);
+    if (SUCCEEDED(hr) && out)
+        hr = wmi_variant_to_int(&v, out) ? E_UNEXPECTED : S_OK;
+    VariantClear(&v);
+    if (FAILED(hr)) wmi_last_hr = hr;
+    return SUCCEEDED(hr) ? 0 : -1;
+}
+
+static int wmi_get_str(IWbemClassObject *obj, const wchar_t *name,
+                       wchar_t *out, int outlen)
+{
+    VARIANT v;
+    int n = -1;
+
+    if (!out || outlen <= 0) return -1;
+    out[0] = 0;
+    VariantInit(&v);
+    if (SUCCEEDED(obj->lpVtbl->Get(obj, (BSTR)name, 0, &v, NULL, NULL)) &&
+        v.vt == VT_BSTR && v.bstrVal) {
+        wcsncpy(out, v.bstrVal, (size_t)outlen - 1);
+        out[outlen - 1] = 0;
+        n = (int)wcslen(out);
+    }
+    VariantClear(&v);
+    return n;
+}
+
+/*
+ * The discrete brightness steps the panel accepts, in provider order.
+ * Returns the entries copied (0 when the provider has no Levels array)
+ * or -1 on failure.
+ */
+static int wmi_get_levels(IWbemClassObject *obj, int *levels, int max)
+{
+    VARIANT v;
+    int n = 0;
+
+    VariantInit(&v);
+    if (SUCCEEDED(obj->lpVtbl->Get(obj, (BSTR)L"Levels", 0, &v, NULL, NULL)) &&
+        (v.vt & ~VT_ARRAY) == VT_UI1 && v.parray) {
+        SAFEARRAY *sa = v.parray;
+        void *data = NULL;
+        long lb, ub, i;
+
+        if (SafeArrayGetLBound(sa, 1, &lb) == S_OK &&
+            SafeArrayGetUBound(sa, 1, &ub) == S_OK &&
+            SafeArrayAccessData(sa, &data) == S_OK) {
+            for (i = lb; i <= ub && n < max; i++)
+                levels[n++] = (int)((const unsigned char *)data)[i];
+            SafeArrayUnaccessData(sa);
+        }
+    }
+    VariantClear(&v);
+    return n;
+}
+
+/* Nearest discrete level to `brightness`; an empty table passes through. */
+static int wmi_snap(int levels[], int n, int brightness)
+{
+    int best = -1, bestd = 0;
+
+    for (int i = 0; i < n; i++) {
+        int d = brightness - levels[i];
+        if (d < 0) d = -d;
+        if (best < 0 || d < bestd) {
+            best = levels[i];
+            bestd = d;
+        }
+    }
+    return best < 0 ? brightness : best;
+}
+
+int shim_wmi_brightness_probe(void)
+{
+    int count = -1;
+
+    wmi_lock();
+    if (!wmi_unsupported) {
+        for (int attempt = 0; attempt < 2 && count < 0; attempt++) {
+            IEnumWbemClassObject *en = NULL;
+
+            if (wmi_query(&en, L"SELECT * FROM WmiMonitorBrightness") != S_OK)
+                continue;
+            count = 0;
+            for (;;) {
+                IWbemClassObject *o = NULL;
+                if (wmi_enum_next(en, &o) != 1)
+                    break;
+                o->lpVtbl->Release(o);
+                count++;
+            }
+            en->lpVtbl->Release(en);
+            if (count == 0) {
+                /* The dynamic Root\wmi provider transiently answers zero
+                 * instances after boot and after display-mode changes, so
+                 * one empty enumeration is not proof the namespace is
+                 * absent: drop the possibly stale connection and retry
+                 * once before classifying the host as a desktop without a
+                 * WMI brightness provider. */
+                count = -1;
+                wmi_drop_services();
+                Sleep(200);
+            }
+        }
+        if (count == 0)
+            wmi_unsupported = 1;
+    }
+    wmi_unlock();
+    return count;
+}
+
+int shim_wmi_brightness_info(int idx, int *current, int *level_min,
+                             int *level_max, int *level_count)
+{
+    IEnumWbemClassObject *en = NULL;
+    IWbemClassObject *o = NULL;
+    int levels[WMI_MAX_LEVELS];
+    int rc = -1;
+
+    wmi_lock();
+    if (idx >= 0 && wmi_query(&en, L"SELECT * FROM WmiMonitorBrightness") == S_OK) {
+        o = wmi_nth(en, idx);
+        if (o) {
+            int n = wmi_get_levels(o, levels, WMI_MAX_LEVELS);
+            if (current && wmi_get_int(o, L"CurrentBrightness", current) == 0) {
+                rc = 0;
+                if (n > 0) {
+                    if (level_min) *level_min = levels[0];
+                    if (level_max) *level_max = levels[n - 1];
+                }
+                if (level_count) *level_count = n;
+            }
+            o->lpVtbl->Release(o);
+        }
+        en->lpVtbl->Release(en);
+    }
+    wmi_unlock();
+    return rc;
+}
+
+int shim_wmi_brightness_set(int idx, int brightness, int *applied)
+{
+    IEnumWbemClassObject *en = NULL, *men = NULL;
+    IWbemClassObject *o = NULL, *mo = NULL, *cls = NULL, *sig = NULL, *in = NULL;
+    IWbemClassObject *mi[WMI_MAX_MONITORS];
+    wchar_t name[512] = {0};
+    int levels[WMI_MAX_LEVELS];
+    int mi_n = 0, mi_pick = -1, target = brightness;
+    int rc = -1;
+
+    wmi_lock();
+    if (idx >= 0 && wmi_query(&en, L"SELECT * FROM WmiMonitorBrightness") == S_OK &&
+        (o = wmi_nth(en, idx))) {
+        wmi_get_str(o, L"InstanceName", name, sizeof(name) / sizeof(name[0]));
+        int n = wmi_get_levels(o, levels, WMI_MAX_LEVELS);
+        if (n > 0)
+            target = wmi_snap(levels, n, brightness);
+        o->lpVtbl->Release(o);
+        o = NULL;
+
+        if (name[0] &&
+            wmi_query(&men, L"SELECT * FROM WmiMonitorBrightnessMethods") == S_OK) {
+            for (;;) {
+                IWbemClassObject *c = NULL;
+                if (wmi_enum_next(men, &c) != 1)
+                    break;
+                if (mi_n < WMI_MAX_MONITORS)
+                    mi[mi_n++] = c;
+                else
+                    c->lpVtbl->Release(c);
+            }
+            for (int i = 0; i < mi_n; i++) {
+                wchar_t mname[512] = {0};
+                if (wmi_get_str(mi[i], L"InstanceName", mname, sizeof(mname) / sizeof(mname[0])) >= 0 &&
+                    wcscmp(name, mname) == 0) {
+                    mi_pick = i;
+                    break;
+                }
+            }
+            /* Single-monitor hosts: fall back to the lone method instance. */
+            if (mi_pick < 0 && mi_n == 1)
+                mi_pick = 0;
+            if (mi_pick < 0 && mi_n > 0)
+                mi_pick = idx < mi_n ? idx : 0;
+        }
+    }
+    if (mi_pick >= 0) {
+        mo = mi[mi_pick];
+        /* The documented method-call recipe: take the input signature from
+         * GetMethod (spawning from the class object itself would produce
+         * an object without the Timeout/Brightness properties), fill it,
+         * and ExecMethod against the instance's own __PATH.  WMI maps MOF
+         * uint32 to signed VT_I4, and Put's Type argument is a CIMTYPE,
+         * so the only hint that survives both quirks is CIM_EMPTY: let
+         * the VARIANT describe the value. */
+        if (wmi_ensure_connected() == S_OK &&
+            wmi_services->lpVtbl->GetObject(wmi_services,
+                (BSTR)L"WmiMonitorBrightnessMethods", 0, NULL, &cls, NULL) == S_OK &&
+            cls->lpVtbl->GetMethod(cls, (BSTR)L"WmiSetBrightness", 0, &sig, NULL) == S_OK &&
+            sig->lpVtbl->SpawnInstance(sig, 0, &in) == S_OK) {
+            VARIANT v;
+            int ok = 0;
+
+            VariantInit(&v);
+            v.vt = VT_I4;
+            v.lVal = 1;
+            if (in->lpVtbl->Put(in, (BSTR)L"Timeout", 0, &v, CIM_EMPTY) == S_OK) {
+                VariantClear(&v);
+                VariantInit(&v);
+                v.vt = VT_UI1;
+                v.bVal = (UCHAR)target;
+                if (in->lpVtbl->Put(in, (BSTR)L"Brightness", 0, &v, CIM_EMPTY) == S_OK)
+                    ok = 1;
+                VariantClear(&v);
+            } else {
+                VariantClear(&v);
+            }
+            if (ok) {
+                wchar_t path[512];
+                IWbemClassObject *outp = NULL;
+                HRESULT hr = E_UNEXPECTED;
+
+                if (wmi_get_str(mo, L"__PATH", path, (int)(sizeof(path) / sizeof(path[0]))) >= 0 &&
+                    path[0]) {
+                    hr = wmi_services->lpVtbl->ExecMethod(wmi_services,
+                        (BSTR)path, (BSTR)L"WmiSetBrightness", 0, NULL, in, &outp, NULL);
+                    if (outp)
+                        outp->lpVtbl->Release(outp);
+                    if (FAILED(hr) &&
+                        (hr == RPC_E_DISCONNECTED || hr == RPC_E_SERVER_DIED))
+                        wmi_drop_services();
+                    if (SUCCEEDED(hr)) {
+                        /* WmiSetBrightness carries no success code, so the
+                         * write is confirmed by re-reading CurrentBrightness;
+                         * the dynamic namespace needs a moment to reflect it,
+                         * so poll briefly before giving up on the readback. */
+                        if (applied) {
+                            int seen = -1;
+
+                            for (int wait = 0; wait < 4 && seen != target; wait++) {
+                                IEnumWbemClassObject *ren = NULL;
+                                IWbemClassObject *ro = NULL;
+
+                                Sleep(150);
+                                if (wmi_query(&ren,
+                                        L"SELECT * FROM WmiMonitorBrightness") == S_OK) {
+                                    ro = wmi_nth(ren, idx);
+                                    if (ro)
+                                        wmi_get_int(ro, L"CurrentBrightness", &seen);
+                                }
+                                if (ro) ro->lpVtbl->Release(ro);
+                                if (ren) ren->lpVtbl->Release(ren);
+                            }
+                            *applied = seen;
+                            rc = seen >= 0 ? 0 : -1;
+                        } else {
+                            rc = 0;
+                        }
+                    }
+                }
+                if (FAILED(hr))
+                    wmi_last_hr = hr;
+            }
+        }
+    }
+    if (en) en->lpVtbl->Release(en);
+    if (men) men->lpVtbl->Release(men);
+    for (int i = 0; i < mi_n; i++)
+        mi[i]->lpVtbl->Release(mi[i]);
+    if (cls) cls->lpVtbl->Release(cls);
+    if (sig) sig->lpVtbl->Release(sig);
+    if (in) in->lpVtbl->Release(in);
+    wmi_unlock();
+    return rc;
+}
+
+int shim_wmi_brightness_last_error(void)
+{
+    int e;
+
+    wmi_lock();
+    e = (int)wmi_last_hr;
+    wmi_unlock();
+    return e;
 }
