@@ -51,12 +51,24 @@ local function disableWifi()
     })
 end
 
+-- Bounded retry state for onInfoWifiOn: when the radio is up but connectivity never
+-- materializes, re-issuing enableWifi() on every InfoWifiOn event churns the Wi-Fi
+-- forever (each attempt also re-triggers the gated request, which re-fires the prompt).
+-- Back off exponentially between attempts; any success or explicit toggle resets it.
+local last_enable_attempt_ts = 0
+local enable_backoff_s = 1
+local ENABLE_BACKOFF_MAX_S = 60
+
 function NetworkListener:onToggleWifi()
     if not NetworkMgr:isWifiOn() then
         enableWifi()
     else
         disableWifi()
     end
+    -- An explicit user toggle always deserves a fresh connectivity verdict.
+    NetworkMgr:invalidateOnlineCache()
+    last_enable_attempt_ts = 0
+    enable_backoff_s = 1
 end
 
 function NetworkListener:onInfoWifiOff()
@@ -65,8 +77,17 @@ end
 
 function NetworkListener:onInfoWifiOn()
     if not NetworkMgr:isOnline() then
+        local now = os.time()
+        if now - last_enable_attempt_ts < enable_backoff_s then
+            logger.dbg("NetworkListener: Wi-Fi re-enable suppressed by backoff for another",
+                        enable_backoff_s - (now - last_enable_attempt_ts), "s")
+            return
+        end
+        last_enable_attempt_ts = now
+        enable_backoff_s = math.min(enable_backoff_s * 2, ENABLE_BACKOFF_MAX_S)
         enableWifi()
     else
+        enable_backoff_s = 1
         local info_text
         local current_network = NetworkMgr:getCurrentNetwork()
         -- this method is only available for some implementations
@@ -180,6 +201,8 @@ function NetworkListener:onNetworkConnected()
     -- This is for the sake of events that don't emanate from NetworkMgr itself (e.g., the Emu)...
     NetworkMgr:setWifiState(true)
     NetworkMgr:setConnectionState(true)
+    NetworkMgr:invalidateOnlineCache()
+    enable_backoff_s = 1
 
     -- You can't set auto_disable_wifi on devices without getNetworkInterfaceName() but guard against it in case it was accidentally set anyway.
     if not NetworkMgr:getNetworkInterfaceName() or not G_reader_settings:isTrue("auto_disable_wifi") then
@@ -195,6 +218,7 @@ function NetworkListener:onNetworkDisconnected()
     logger.dbg("NetworkListener: onNetworkDisconnected")
     NetworkMgr:setWifiState(false)
     NetworkMgr:setConnectionState(false)
+    NetworkMgr:invalidateOnlineCache()
 
     NetworkListener:_unscheduleActivityCheck()
     -- Reset NetworkMgr's beforeWifiAction marker

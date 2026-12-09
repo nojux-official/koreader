@@ -22,7 +22,9 @@ local OPDS = WidgetContainer:extend{
     default_servers = {
         {
             title = "Project Gutenberg",
-            url = "https://m.gutenberg.org/ebooks.opds/?format=opds",
+            -- NOTE: m.gutenberg.org 301-redirects to this exact URL anyway; point
+            -- straight at it to skip the hop (c.f., Gutenberg's OPDS docs).
+            url = "https://www.gutenberg.org/ebooks.opds/?format=opds",
         },
         {
             title = "Standard Ebooks",

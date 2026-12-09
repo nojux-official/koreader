@@ -184,6 +184,22 @@ else
 	msg "no libleptonica-*.dll in $output/libs"
 fi
 
+# The calibre stream message queue (ui/message/streammessagequeue.lua) loads
+# these through ffi.loadlib("zmq", "5") / ffi.loadlib("czmq", "4"); MinGW
+# builds them unversioned (libzmq.dll, libczmq.dll) and ffi/loadlib.lua falls
+# back to the plain name on Windows. Without them, StreamMessageQueue silently
+# fails to load and wireless.lua misreports the calibre connect as a
+# "handshake timeout". See also base/cmake/CMakeLists.txt: both projects are
+# part of the default build on every platform.
+if [[ ! -f $output/libs/libzmq.dll || ! -f $output/libs/libczmq.dll ]]; then
+	echo "win32-stage: libzmq.dll and/or libczmq.dll missing from $output/libs." >&2
+	echo "Build them with 'make TARGET=win32 czmq'." >&2
+	exit 1
+fi
+for dll in libzmq.dll libczmq.dll; do
+	place "$output/libs/$dll" "$release/libs/$dll"
+done
+
 # The frontend requires "json", which is dkjson under another name.
 place "$output/thirdparty/dkjson/source/dkjson.lua" "$release/json.lua"
 # }}}
@@ -303,6 +319,11 @@ place_dos() { # place_dos SRC DEST
 }
 place_dos "$win32/koreader.cmd" "$release/koreader.cmd"
 place_dos "$win32/start.bat" "$release/start.bat"
+# Network self-check harness (plan section 7): run netcheck.cmd from the
+# release root to re-verify the connectivity gate, the subprocess gap and the
+# calibre ZeroMQ staging without booting the UI.
+place_dos "$win32/netcheck.cmd" "$release/netcheck.cmd"
+place "$root/spec/unit/win32_net_spec.lua" "$release/spec/unit/win32_net_spec.lua"
 place "$win32/koreader.ico" "$release/koreader.ico"
 # The packaging/how-to-run guide. Kept separate from the upstream README.md so
 # a re-stage never clobbers it and the two do not compete for the same name.
@@ -342,7 +363,7 @@ if have x86_64-w64-mingw32-objdump || have objdump; then
 			version.dll | winmm.dll | dbghelp.dll | iphlpapi.dll | psapi.dll | shlwapi.dll | \
 			kernel.app | ntdll.dll | bcrypt.dll | crypt32.dll | secur32.dll | normaliz.dll | \
 			setupapi.dll | cfgmgr32.dll | delayimp.dll | wldp.dll | mswsock.dll | dnsapi.dll | \
-			ntasn1.dll | nsi.dll | userenv.dll | profapi.dll | wlanapi.dll | mfc*.dll | \
+			ntasn1.dll | nsi.dll | userenv.dll | profapi.dll | wlanapi.dll | rpcrt4.dll | \
 			msvcp*.dll | vcruntime*.dll | ucrt*.dll | btk*.dll) continue ;;
 		esac
 		if [[ ! -e $release/$dep && ! -e $release/libs/$dep ]]; then
