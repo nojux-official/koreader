@@ -150,13 +150,6 @@ ifdef ANDROID
 endif
 	@echo "[*] Install update once marker"
 	@echo "# This file indicates that update once patches have not been applied yet." > $(INSTALL_DIR)/koreader/update_once.marker
-ifdef WIN32
-	@echo "[*] Install runtime libraries for win32..."
-	$(SYMLINK) $(WIN32_DIR)/*.dll $(INSTALL_DIR)/koreader/
-	@echo "[*] Install win32 interpreter entry points..."
-	cp -f $(OUTPUT_DIR)/luajit $(INSTALL_DIR)/koreader/luajit.exe
-	cp -f $(OUTPUT_DIR)/libs/lua51.dll $(INSTALL_DIR)/koreader/lua51.dll
-endif
 	@echo "[*] Install plugins"
 	$(SYMLINK) plugins $(INSTALL_DIR)/koreader/
 	@echo "[*] Install resources"
@@ -167,6 +160,12 @@ endif
 	! test -L $(INSTALL_DIR)/koreader/data || rm $(INSTALL_DIR)/koreader/data
 	install -d $(INSTALL_DIR)/koreader/data
 	$(SYMLINK) $(strip $(DATADIR_FILES)) $(INSTALL_DIR)/koreader/data/
+ifdef WIN32
+	# Last, so that the `$(SYMLINK) resources/fonts …` above cannot re-nest the
+	# font families inside the fonts dir stage.sh has just flattened.
+	@echo "[*] Install win32 runtime libraries, Lua modules and launchers..."
+	bash $(WIN32_DIR)/stage.sh $(INSTALL_DIR)/koreader $(OUTPUT_DIR) $(CURDIR)
+endif
 
 base: base-all
 

@@ -1,0 +1,61 @@
+/* Windows resources for the KOReader launcher stub.
+ *
+ * Built by windres (see make/win32.mk). The version numbers are injected from
+ * the Makefile so the exe's file properties match the KOReader release:
+ *   -DKO_VER_MAJOR=2026 -DKO_VER_MINOR=7 -DKO_VER_PATCH=2 -DKO_VERSION_STR='"v2026.07.2"'
+ */
+
+#include <windows.h>
+
+#ifndef KO_VER_MAJOR
+#define KO_VER_MAJOR 0
+#endif
+#ifndef KO_VER_MINOR
+#define KO_VER_MINOR 0
+#endif
+#ifndef KO_VER_PATCH
+#define KO_VER_PATCH 0
+#endif
+#ifndef KO_VERSION_STR
+#define KO_VERSION_STR "0"
+#endif
+#ifndef KO_COPYRIGHT
+#define KO_COPYRIGHT "Koreader contributors - GNU Affero General Public License v3.0"
+#endif
+
+#define STRINGIFY2(x) #x
+#define STRINGIFY(x) STRINGIFY2(x)
+
+/* 1 == IDI_APPLICATION, so the stub reuses the KOReader icon by class default. */
+1 24 "app.manifest"
+
+1 ICON "koreader.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     KO_VER_MAJOR, KO_VER_MINOR, KO_VER_PATCH, 0
+PRODUCTVERSION  KO_VER_MAJOR, KO_VER_MINOR, KO_VER_PATCH, 0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "KOReader"
+            VALUE "FileDescription",  "KOReader"
+            VALUE "FileVersion",      KO_VERSION_STR
+            VALUE "InternalName",     "koreader"
+            VALUE "LegalCopyright",   KO_COPYRIGHT
+            VALUE "OriginalFilename", "koreader.exe"
+            VALUE "ProductName",      "KOReader"
+            VALUE "ProductVersion",   KO_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
