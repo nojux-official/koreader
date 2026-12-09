@@ -102,3 +102,15 @@ EXPORTS
     htonl               = shim_htonl
     ntohs               = shim_ntohs
     ntohl               = shim_ntohl
+    ; win32-only networking helpers (no POSIX name to collide with)
+    koreader_get_default_route  = shim_get_default_route
+    koreader_icmp_ping          = shim_icmp_ping
+    koreader_wlan_is_on         = shim_wlan_is_on
+    koreader_wlan_set_radio     = shim_wlan_set_radio
+    koreader_wlan_is_connected  = shim_wlan_is_connected
+    koreader_wlan_ssid          = shim_wlan_ssid
+    koreader_wlan_disconnect    = shim_wlan_disconnect
+    koreader_wlan_reconnect     = shim_wlan_reconnect
+    koreader_wlan_interface_name = shim_wlan_interface_name
+    koreader_wlan_radio_control = shim_wlan_radio_control
+    koreader_open_wifi_settings = shim_open_wifi_settings
