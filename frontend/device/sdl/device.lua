@@ -205,7 +205,9 @@ function Device:init()
     -- Pickup the updated window sizes if they were enforced in S.open (we'll get the coordinates via the initial SDL_WINDOWEVENT_MOVED)...
     self.window.width = self.screen.w
     self.window.height = self.screen.h
-    self.powerd = require("device/sdl/powerd"):new{device = self}
+    -- Device classes can plug a real power backend here (c.f., the Win32
+    -- section); everyone else stays on the logging emulator stub.
+    self.powerd = require(self.powerd_module or "device/sdl/powerd"):new{device = self}
 
     local ok, re = pcall(self.screen.setWindowIcon, self.screen, "resources/koreader.png")
     if not ok then logger.warn(re) end
@@ -513,6 +515,9 @@ frontend/device/win32_net.lua), so this is a real backend: it flips the actual r
 --]]
 local Win32 = Emulator:extend{
     model = "Windows",
+    -- A real frontlight backend instead of the SDL one that only logs (c.f.,
+    -- device/win32/powerd.lua).
+    powerd_module = "device/win32/powerd",
     -- Unlike the fake Emulator toggle, which only flips a settings key, we can really
     -- drive the radio, so the framework is allowed to tear Wi-Fi down on its own.
     hasSeamlessWifiToggle = yes,
@@ -521,6 +526,52 @@ local Win32 = Emulator:extend{
     -- And the OS owns DHCP, so there is no lease for us to restore behind its back.
     hasWifiRestore = no,
 }
+
+--[[--
+The Emulator flags hasFrontlight/hasNaturalLight/hasNaturalLightApi = yes
+unconditionally, which makes the brightness menu promise a slider that only
+talks to a log line.  On Windows we can usually do better, but not always
+(remote sessions and some virtual displays refuse the gamma ramp, and desktops
+have no WMI brightness provider), so probe the truth once at load time.
+
+NOTE: This runs while the module is being required, which is exactly when
+dispatcher.lua and the settings menu evaluate Device:hasFrontlight() to decide
+whether to build the frontlight UI at all; probing later would be too late.
+--]]--
+do
+    local has_wmi, has_ramp = false, false
+    local ok, Win32Light = pcall(require, "device/win32_light")
+    if ok and type(Win32Light) == "table" and Win32Light.enabled then
+        local ok_wmi, wmi = pcall(function() return Win32Light.wmi.available() end)
+        local ok_ramp, ramp = pcall(Win32Light.natural_light_usable)
+        has_wmi = ok_wmi and wmi or false
+        has_ramp = ok_ramp and ramp or false
+    end
+    Win32.hasFrontlight = (has_wmi or has_ramp) and yes or no
+    -- Natural light *is* the ramp here, so its availability is the ramp's.
+    Win32.hasNaturalLight = has_ramp and yes or no
+    Win32.hasNaturalLightApi = has_ramp and yes or no
+    logger.info("Win32 device: frontlight backend is",
+                has_wmi and "WMI panel brightness" or (has_ramp and "gamma-ramp dimming" or "unusable"),
+                ", natural light", has_ramp and "available" or "unavailable")
+end
+
+function Win32:saveSettings()
+    if self.powerd and self.powerd.saveSettings then
+        self.powerd:saveSettings()
+    end
+end
+
+function Win32:exit()
+    -- Hand the user's gamma curve back before anything is torn down; Generic
+    -- would not know to ask the powerd, and a leaked tint outlives the
+    -- process until the next display-mode change.
+    local ok, Win32Light = pcall(require, "device/win32_light")
+    if ok and type(Win32Light) == "table" and Win32Light.enabled then
+        Win32Light.restore_gamma()
+    end
+    Generic.exit(self)
+end
 
 -- WlanConnect issued while the radio is still coming up is dropped by most
 -- drivers, and the probe needed a few seconds after SetStateAsync(On) before a

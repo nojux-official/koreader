@@ -18,8 +18,9 @@
 #     equivalent of their install step is not always re-run, so they are
 #     placed explicitly.
 #   * the tree is loaded through `require("json")`, which is dkjson renamed.
-#   * fonts and ffi/ need normalising: the generic install steps both land the
-#     payload one level too deep and can serve a stale snapshot (see section 5).
+#   * fonts, ffi/ and frontend/ need normalising: the generic install steps both
+#     land the payload one level too deep and can serve a stale snapshot (see
+#     section 5).
 #   * koreader.exe / koreader.cmd / start.bat / koreader.ico are the launch
 #     entry points (see platform/win32/launcher).
 #   * a development tree accumulates probe scripts and build leftovers that
@@ -149,16 +150,16 @@ fi
 if [[ -n $CC && -f $shim_src && ( ! -e $target || $shim_src -nt $target ) ]]; then
 	# The prebuilt DLL we track is only a fallback for environments without a
 	# MinGW toolchain; building it here keeps a source change from silently
-	# shipping the previous binary. The last four libraries are what the Wi-Fi
-	# and WinRT helpers pull in: without them the link fails on Wlan*, Ro*,
-	# WindowsCreateString and the COM/OLE entry points.
+	# shipping the previous binary. The last five libraries are what the Wi-Fi,
+	# WinRT and WMI helpers pull in: without them the link fails on Wlan*, Ro*,
+	# WindowsCreateString and the COM/OLE/WMI entry points.
 	msg "building posix-shim.dll with $CC"
 	tmp=$(mktemp -d)
 	trap 'rm -rf "$tmp"' EXIT
 	if (cd "$tmp" && "$CC" -shared -O2 -Wall -Wextra -Wno-unused-parameter \
 		-o posix-shim.dll "$shim_src" "$shim_def" \
 		-lws2_32 -liphlpapi -lwinmm -lpsapi -lshell32 \
-		-lole32 -loleaut32 -lruntimeobject -lwlanapi); then
+		-lole32 -loleaut32 -lruntimeobject -lwlanapi -lwbemuuid); then
 		place "$tmp/posix-shim.dll" "$target"
 	else
 		msg "WARNING: posix-shim.dll build failed; falling back to the tracked prebuilt DLL"
@@ -276,6 +277,19 @@ if [[ -d $root/base/ffi ]]; then
 	msg "refreshed ffi/ from base/ffi"
 else
 	msg "no $root/base/ffi (skipped ffi)"
+fi
+
+# frontend/ is the same one-time snapshot: the Makefile's install step links it
+# once, MSYS `ln` degrades to a copy, and no later rule refreshes it, so
+# Lua-only edits stay invisible to the release tree until this re-copy. Stage
+# it from the repository for the same reason as ffi/ above.
+if [[ -d $root/frontend ]]; then
+	rm -rf -- "$release/frontend"
+	install -d "$release/frontend"
+	cp -pr -- "$root/frontend/." "$release/frontend/"
+	msg "refreshed frontend/ from the repository"
+else
+	msg "no $root/frontend (skipped frontend)"
 fi
 
 # Fail loudly on what the frontend cannot start without, exactly like section 4
