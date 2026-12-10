@@ -1719,15 +1719,16 @@ end
 
 local function extractDictionary(archive, extract_to)
     -- Ensure the parent directory exists.
-    local ok, err = util.makePath(ffiUtil.dirname(extract_to))
+    local dir = ffiUtil.dirname(extract_to)
+    local ok, err = util.makePath(dir)
     if not ok then
-        return ok, err
+        return false, err or string.format("makePath(%s) failed", dir)
     end
     -- If there's a previously extracted directory, remove it.
     if lfs.attributes(extract_to, "mode") then
         ok, err = ffiUtil.purgeDir(extract_to)
         if not ok then
-            return ok, err
+            return false, err or string.format("purgeDir(%s) failed", extract_to)
         end
     end
     -- Create a temporary directory alongside the final directory.
@@ -1747,6 +1748,11 @@ local function extractDictionary(archive, extract_to)
             end
         end
         ok, err = not arc.err, arc.err
+    else
+        err = arc.err
+    end
+    if not ok then
+        err = err or string.format("cannot extract %s", archive)
     end
     arc:close()
     os.remove(archive)
@@ -1771,6 +1777,9 @@ local function extractDictionary(archive, extract_to)
         else
             -- No root, just rename the whole temporary directory.
             ok, err = os.rename(tmpdir, extract_to)
+        end
+        if not ok then
+            err = err or string.format("cannot move extracted files to %s", extract_to)
         end
     else
         ffiUtil.purgeDir(tmpdir)
@@ -1854,7 +1863,7 @@ function ReaderDictionary:downloadDictionary(dict)
     local dict_dir = self.data_dir.."/"..util.getSafeFilename(dict.name, ffiUtil.realpath(self.data_dir))
     local ok, err = extractDictionary(dict_archive, dict_dir)
     if not ok then
-        show_info(T(_("Extraction failed:\n\n%1"), BD.ltr(err)))
+        show_info(T(_("Extraction failed:\n\n%1"), BD.ltr(err or _("unknown error"))))
         return
     end
 
