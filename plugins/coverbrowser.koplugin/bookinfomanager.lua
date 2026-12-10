@@ -140,6 +140,11 @@ function BookInfoManager:init()
     self.subprocesses_pids = {}
     self.subprocesses_last_added_time = 0
     self.subprocesses_killall_timeout_time = time.s(300) -- cleanup timeout for stuck subprocesses
+    -- Chunking used when we have to extract in-process (no fork(), i.e. win32):
+    -- extract at least one book, and stop early once the budget is spent, then
+    -- let UIManager breathe for an interval before the next chunk.
+    self.inprocess_chunk_time_budget = time.s(0.15)
+    self.inprocess_chunk_interval = 0.05
     -- 300 seconds should be more than enough to open and get info from 9-10 books
     -- Whether to use former blitbuffer:scale() (default to using MuPDF)
     self.use_legacy_image_scaling = G_reader_settings:isTrue("legacy_image_scaling")
@@ -634,7 +639,15 @@ function BookInfoManager:collectSubprocesses()
         -- In-place removal, hence the reverse iteration.
         for i = #self.subprocesses_pids, 1, -1 do
             local pid = self.subprocesses_pids[i]
-            if FFIUtil.isSubProcessDone(pid) then
+            if pid < 0 then
+                -- In-process pseudo pid: there's no real process to waitpid() on.
+                -- It's done when the chunked job has run out of files, and we still
+                -- have to honour a termination request.
+                if self.bg_extract_files == nil or self.bg_extract_pending_terminate then
+                    table.remove(self.subprocesses_pids, i)
+                    UIManager:allowStandby()
+                end
+            elseif FFIUtil.isSubProcessDone(pid) then
                 table.remove(self.subprocesses_pids, i)
                 -- Prevent has been issued for each bg task spawn, we must allow for each death too.
                 UIManager:allowStandby()
@@ -677,8 +690,26 @@ end
 
 function BookInfoManager:terminateBackgroundJobs()
     logger.dbg("terminating", #self.subprocesses_pids, "subprocesses")
+    if self.bg_extract_files then
+        -- In-process job: we can't interrupt the Lua code running in our own
+        -- process, but we can drop the remaining files and stop rescheduling.
+        logger.dbg("stopping in-process extraction after", self.bg_extract_index - 1, "of", #self.bg_extract_files, "books")
+        self.bg_extract_files = nil
+        self.bg_extract_index = nil
+        self.bg_extract_pending_terminate = true
+        if self._inprocess_chunk_action then
+            local action = self._inprocess_chunk_action
+            self._inprocess_chunk_action = nil
+            UIManager:unschedule(action)
+        end
+        -- extractBookInfo() left crengine pointing at our temporary indexing cache:
+        -- give the main cache back now rather than at the next collection round.
+        self:restoreCreCacheDir()
+    end
     for i=1, #self.subprocesses_pids do
-        FFIUtil.terminateSubProcess(self.subprocesses_pids[i])
+        if self.subprocesses_pids[i] >= 0 then
+            FFIUtil.terminateSubProcess(self.subprocesses_pids[i])
+        end
     end
 end
 
@@ -717,6 +748,17 @@ function BookInfoManager:extractInBackground(files)
         Device:enableCPUCores(2)
     end
 
+    if not Device:hasSubprocess() then
+        -- No fork() on this platform (i.e., win32, where the POSIX shim declines it).
+        -- Extracting is still possible, and expected by the UI: do it in-process, in
+        -- small chunks, so the UIManager keeps a chance to repaint between books.
+        -- Returning false here would make the file browser complain that the job
+        -- couldn't be started, and covers/metadata would never show up.
+        logger.warn("Subprocesses unsupported, extracting book info in-process")
+        self:_startInProcessExtraction(files)
+        return true
+    end
+
     -- Run task in sub-process, and remember its pid
     local task_pid = FFIUtil.runInSubProcess(task)
     if not task_pid then
@@ -729,8 +771,115 @@ function BookInfoManager:extractInBackground(files)
     table.insert(self.subprocesses_pids, task_pid)
     self.subprocesses_last_added_time = time.now()
 
+    self:_scheduleSubprocessesCollection()
+    return true
+end
+
+-- In-process extraction (platforms without fork())
+--
+-- We can't interrupt a Lua function already running in our own process, so the
+-- files are consumed one (time-boxed) chunk at a time through UIManager:scheduleIn(),
+-- and termination only stops the remaining chunks. We pretend to be a subprocess by
+-- pushing a pseudo pid into self.subprocesses_pids, which keeps the whole
+-- collect/isExtractingInBackground machinery unchanged.
+function BookInfoManager:_startInProcessExtraction(files)
+    -- Any previous in-process job is dropped: its remaining files are superseded
+    -- by these ones (the forked path gets away with killing the old process instead).
+    self:_dropInProcessPseudoPids()
+    self.bg_extract_files = files
+    self.bg_extract_index = 1
+    self.bg_extract_pending_terminate = nil
+    -- Negative, and unique: collectSubprocesses() treats pid < 0 as our in-process
+    -- pseudo job instead of calling waitpid() on it.
+    self.inprocess_pseudo_pid = (self.inprocess_pseudo_pid or 0) - 1
+    table.insert(self.subprocesses_pids, self.inprocess_pseudo_pid)
+
+    -- Same prevent/allow pairing as the subprocess path, undone in collectSubprocesses()
+    UIManager:preventStandby()
+    self.subprocesses_last_added_time = time.now()
+
+    -- Run the first chunk right away, so the first items are usually ready when the
+    -- file browser first looks (it reschedules its update every second).
+    self:_runInProcessExtractionChunk()
+
+    self:_scheduleSubprocessesCollection()
+end
+
+function BookInfoManager:_dropInProcessPseudoPids()
+    -- Remove stale pseudo pids (and balance their preventStandby()) before starting
+    -- a new in-process job. A previous terminateBackgroundJobs() call leaves one
+    -- around until the next collectSubprocesses() round.
+    for i = #self.subprocesses_pids, 1, -1 do
+        if self.subprocesses_pids[i] < 0 then
+            table.remove(self.subprocesses_pids, i)
+            UIManager:allowStandby()
+        end
+    end
+end
+
+function BookInfoManager:_runInProcessExtractionChunk()
+    local files = self.bg_extract_files
+    if not files then
+        return
+    end
+    local deadline = time.now() + self.inprocess_chunk_time_budget
+    local nb_done = 0
+    while self.bg_extract_index <= #files do
+        local entry = files[self.bg_extract_index]
+        self.bg_extract_index = self.bg_extract_index + 1
+        local filepath = entry.filepath
+        local cover_specs = entry.cover_specs
+        logger.dbg("  in-process extracting:", filepath)
+        -- One book at a time: if the document we open crashes the engine, or the
+        -- DB is busy, we'd rather lose that entry than the whole job.
+        local ok, err = pcall(self.extractBookInfo, self, filepath, cover_specs)
+        if not ok then
+            logger.warn("In-process book info extraction failed:", filepath, err)
+        end
+        nb_done = nb_done + 1
+        if time.now() >= deadline then
+            break
+        end
+    end
+
+    if self.bg_extract_index > #files then
+        self:_finishInProcessExtraction()
+    else
+        -- Yield to UIManager (and to the cover grid) before the next books.
+        -- Short enough that covers pop in progressively, long enough that the
+        -- chunk itself dominates the time spent.
+        if self._inprocess_chunk_action then
+            UIManager:unschedule(self._inprocess_chunk_action)
+        end
+        self._inprocess_chunk_action = function()
+            self:_runInProcessExtractionChunk()
+        end
+        UIManager:scheduleIn(self.inprocess_chunk_interval, self._inprocess_chunk_action)
+        logger.dbg("  in-process extraction paused after", nb_done, "books,",
+                   #files - self.bg_extract_index + 1, "left")
+    end
+end
+
+function BookInfoManager:_finishInProcessExtraction()
+    if self._inprocess_chunk_action then
+        local action = self._inprocess_chunk_action
+        self._inprocess_chunk_action = nil
+        UIManager:unschedule(action)
+    end
+    self.bg_extract_files = nil
+    self.bg_extract_index = nil
+    self.bg_extract_pending_terminate = nil
+    -- Hand crengine back its real cache dir before collectSubprocesses() purges
+    -- tmpcr3cache, which this process would otherwise still be writing to.
+    self:restoreCreCacheDir()
+    -- Let collectSubprocesses() do the actual bookkeeping (it is the only place
+    -- that balances preventStandby() and re-enables a single CPU core).
+    self:_scheduleSubprocessesCollection()
+end
+
+function BookInfoManager:_scheduleSubprocessesCollection()
     -- We need to collect terminated jobs pids (so they do not stay "zombies"
-    -- and fill linux processes table)
+    -- and fill linux processes table), and to finalize in-process jobs.
     -- We set a single scheduled action for that
     if not self.subprocesses_collector then -- there's not one already scheduled
         self.subprocesses_collector = true
@@ -741,7 +890,27 @@ function BookInfoManager:extractInBackground(files)
             end
         )
     end
-    return true
+end
+
+function BookInfoManager:restoreCreCacheDir()
+    if not self.cre_cache_overriden then
+        return
+    end
+    self.cre_cache_overriden = nil
+    -- extractBookInfo() points crengine at our temporary indexing cache. That is
+    -- only sound while it runs isolated in a forked child: in-process, it would
+    -- keep redirecting (and wiping, it uses remove_previous=true) the cache of the
+    -- book the user actually reads. Hand it back the regular one.
+    local ok, CreDocument = pcall(require, "document/credocument")
+    if ok and CreDocument.engineInit and CreDocument.cacheInit then
+        local ok2, err = pcall(function()
+            CreDocument:engineInit()
+            CreDocument:cacheInit()
+        end)
+        if not ok2 then
+            logger.warn("Failed restoring crengine cache directory:", err)
+        end
+    end
 end
 
 function BookInfoManager:cleanUp()
