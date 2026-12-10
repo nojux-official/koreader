@@ -548,7 +548,7 @@ function Trapper:dismissableRunInSubprocess(task, trap_widget_or_string, task_re
     local completed = false
     local ret_values
 
-    local pid, parent_read_fd = ffiutil.runInSubProcess(function(pid, child_write_fd)
+    local pid, parent_read_fd, subprocess_err = ffiutil.runInSubProcess(function(pid, child_write_fd)
         local output_str = ""
         if task_returns_simple_string then
             -- task is assumed to return only a string or nil,
@@ -574,7 +574,19 @@ function Trapper:dismissableRunInSubprocess(task, trap_widget_or_string, task_re
         ffiutil.writeToFD(child_write_fd, output_str, true)
     end, true) -- with_pipe = true
 
-    if pid then
+    if not pid then
+        -- No subprocess (fork unsupported, e.g., on win32, or pipe/fork creation failed).
+        -- Returning a bare `false` here would be misread by callers as "user cancelled",
+        -- so run the task in-process instead. It won't be dismissable, but it will actually run.
+        logger.warn("Trapper:dismissableRunInSubprocess: falling back to in-process run:",
+                    subprocess_err or "unknown subprocess error")
+        completed = true
+        if task_returns_simple_string then
+            ret_values = task()
+        else
+            ret_values = table.pack(task())
+        end
+    elseif pid then
         -- We check regularly if subprocess is done, and we give control
         -- in the meantime to UIManager so our trap_widget's dismiss_callback
         -- get a chance to be triggered, in which case we'll terminate the
@@ -679,8 +691,10 @@ function Trapper:dismissableRunInSubprocess(task, trap_widget_or_string, task_re
     if ret_values then
         if task_returns_simple_string then
             return completed, ret_values
-        else
+        elseif ret_values.n ~= nil then
             return completed, unpack(ret_values, 1, ret_values.n)
+        else
+            return completed, ret_values
         end
     end
     return completed

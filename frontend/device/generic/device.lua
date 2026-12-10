@@ -396,6 +396,13 @@ function Device:hasKeyboardTextInput()
     return self.input.hw_text_layout ~= nil
 end
 
+-- True when fork()-based subprocesses (ffi/util's runInSubProcess & friends) work.
+-- False on platforms (i.e., win32) where the C library has no fork(); UI code should
+-- fall back to in-process execution instead of silently treating the failure as a cancel.
+function Device:hasSubprocess()
+    return require("ffi/util").supportsSubProcess()
+end
+
 function Device:setScreenDPI(dpi_override)
     -- Passing a nil resets to defaults and clears the override flag
     self.screen:setDPI(dpi_override)
