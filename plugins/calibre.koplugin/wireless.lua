@@ -198,6 +198,27 @@ function CalibreWireless:JSONReceiveCallback()
     end
 end
 
+-- Whether the ZeroMQ runtime (libzmq/libczmq) is actually loadable.
+-- ui/message/streammessagequeue ffi.loadlib()s both at require time; when the DLLs
+-- are missing (e.g., never staged on win32), the pcall in connectToCalibre used to
+-- swallow that and report a completely misleading "handshake timeout". Report the
+-- real cause instead.
+local has_zmq
+function CalibreWireless:hasZeroMQ()
+    if has_zmq == nil then
+        local ok, err = pcall(function()
+            local ffi = require("ffi")
+            ffi.loadlib("zmq", "5")
+            ffi.loadlib("czmq", "4")
+        end)
+        has_zmq = ok
+        if not ok then
+            logger.warn("calibre: ZeroMQ runtime unavailable:", err)
+        end
+    end
+    return has_zmq
+end
+
 function CalibreWireless:initCalibreMQ(host, port)
     local StreamMessageQueue = require("ui/message/streammessagequeue")
     if self.calibre_socket == nil then
@@ -323,7 +344,12 @@ function CalibreWireless:connect()
         self.re = re
         self.invalid_password = false
         self.disconnected_by_server = false
-        if pcall(self.initCalibreMQ, self, host, port) then
+        local init_ok, init_err
+        local zmq_missing = not self:hasZeroMQ()
+        if not zmq_missing then
+            init_ok, init_err = pcall(self.initCalibreMQ, self, host, port)
+        end
+        if init_ok then
             CalibreMetadata:init(inbox_dir)
             -- And wait for initial requests: GET_INITIALIZATION_INFO, followed by
             -- GET_DEVICE_INFORMATION (or a specific DISPLAY_MESSAGE on password error).
@@ -334,6 +360,7 @@ function CalibreWireless:connect()
                 end
             end
         else
+            logger.warn("calibre: failed to start the message queue:", init_err)
             ok = nil
         end
         if ok == false then
@@ -344,12 +371,17 @@ function CalibreWireless:connect()
         if self.invalid_password then
             ok, err = false, "invalid password"
         elseif not ok then
-            -- Manually open a TCP connection to get a more informative error.
-            ok, err = check_host_port(host, port)
-            if ok then
-                ok, err = false, "handshake timeout"
+            if zmq_missing then
+                -- Not a network problem at all: the ZMQ runtime can't even be loaded.
+                ok, err = false, "ZeroMQ unavailable"
             else
-                err = err:lower()
+                -- Manually open a TCP connection to get a more informative error.
+                ok, err = check_host_port(host, port)
+                if ok then
+                    ok, err = false, "handshake timeout"
+                else
+                    err = err:lower()
+                end
             end
         end
     end

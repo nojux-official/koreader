@@ -1330,21 +1330,62 @@ function FileManager:showFiles(path, focused_file, selected_files)
     UIManager:show(file_manager)
 end
 
+-- Win32 has no fork()/execve() (the posix shim stubs them as ENOSYS) and no /bin/mv,
+-- so these three operations run natively there instead of through util.execute.
+local is_win32 = jit.os == "Windows"
+
+local function copyTree(from, to)
+    if lfs.attributes(from, "mode") ~= "directory" then
+        return ffiUtil.copyFile(from, to) == nil
+    end
+    lfs.mkdir(to)
+    if lfs.attributes(to, "mode") ~= "directory" then
+        return false
+    end
+    for entry in lfs.dir(from) do
+        if entry ~= "." and entry ~= ".." then
+            if not copyTree(ffiUtil.joinPath(from, entry), ffiUtil.joinPath(to, entry)) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
 --- A shortcut to execute mv.
 -- @treturn boolean result of mv command
 function FileManager:moveFile(from, to)
+    if is_win32 then
+        if os.rename(from, to) then
+            return true
+        end
+        -- Different drive letters make os.rename fail: emulate mv with copy + remove.
+        if not copyTree(from, to) then
+            return false
+        end
+        if lfs.attributes(from, "mode") == "directory" then
+            return ffiUtil.purgeDir(from) and true or false
+        end
+        return os.remove(from) and true or false
+    end
     return ffiUtil.execute(self.mv_bin, from, to) == 0
 end
 
 --- A shortcut to execute cp.
 -- @treturn boolean result of cp command
 function FileManager:copyFileFromTo(from, to)
+    if is_win32 then
+        return ffiUtil.copyFile(from, to) == nil
+    end
     return ffiUtil.execute(self.cp_bin, from, to) == 0
 end
 
 --- A shortcut to execute cp recursively.
 -- @treturn boolean result of cp command
 function FileManager:copyRecursive(from, to)
+    if is_win32 then
+        return copyTree(from, to)
+    end
     return ffiUtil.execute(self.cp_bin, "-r", from, to ) == 0
 end
 
