@@ -72,9 +72,6 @@ local EXPONENT = 0.25
 local BLUE_CUT = 0.45
 local RED_BOOST = 0.18
 local GREEN_CUT = 0.10
--- A baseline whose top red is this much brighter than its top green is the
--- fingerprint of system Night Light (or a warm ICC profile) already being on.
-local NIGHT_LIGHT_RATIO = 1.10
 
 local baseline = nil       -- the user's live ramp, captured once
 M.ramp_unsupported = false -- one-shot: GDI refused us, stop trying

@@ -85,9 +85,11 @@ end
 function DataStorage:getFullDataDir()
     if full_data_dir then return full_data_dir end
 
-    if string.sub(self:getDataDir(), 1, 1) == "/" then
-        full_data_dir = self:getDataDir()
-    elseif self:getDataDir() == "." then
+    local full_dir = self:getDataDir()
+    -- Absolute paths: POSIX (leading slash), UNC, or a Windows drive letter.
+    if string.match(full_dir, "^[/\\]") or string.match(full_dir, "^%a:[/\\]") then
+        full_data_dir = full_dir
+    elseif full_dir == "." then
         full_data_dir = lfs.currentdir()
     end
 
