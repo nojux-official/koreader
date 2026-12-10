@@ -220,6 +220,15 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID res)
     if (reason == DLL_PROCESS_ATTACH) {
         ensure_wsa();
         DisableThreadLibraryCalls(h);
+        /* KOReader's Lua opens downloads with io.open(path, "w") and then feeds
+         * them to ltn12.sink.file, i.e. it relies on the POSIX convention that
+         * bytes reach the file untouched.  UCRT's default file mode is text,
+         * which rewrites every \n as \r\n, so a tar.gz lands on disk a few
+         * percent larger and gzip rejects it ("invalid compressed data--format
+         * violated").  The mode is process-wide CRT state, and this shim is the
+         * only Windows-specific module guaranteed to be loaded before any
+         * transfer runs, so flip it here rather than patching each call site. */
+        _set_fmode(_O_BINARY);
     }
     return TRUE;
 }
