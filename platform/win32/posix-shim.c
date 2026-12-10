@@ -1711,8 +1711,15 @@ static void *radios_factory(void)
         return cached;
     }
 
+    /* NOTE: S_FALSE must be accepted. It means the process already has a
+     * multithreaded apartment, which is exactly what the WMI backlight probe
+     * leaves behind when the frontlight runs first -- treating it as a failure
+     * made radio control look unavailable and degraded the Wi-Fi toggle to
+     * opening ms-settings. RPC_E_CHANGED_MODE means someone else picked a
+     * different apartment model; WinRT calls still work from our threads, so we
+     * accept that too but must not uninitialise the apartment on the way out. */
     hr = RoInitialize(RO_INIT_MULTITHREADED);
-    if (hr != S_OK && hr != RPC_E_CHANGED_MODE) {
+    if (hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
         radios_statics_failed = 1;
         radios_unlock();
         return NULL;
