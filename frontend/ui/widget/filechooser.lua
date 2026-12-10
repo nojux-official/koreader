@@ -163,6 +163,9 @@ function FileChooser:getListItem(dirpath, f, fullpath, attributes, collate)
         text = f,
         path = fullpath,
         attr = attributes,
+        -- f comes from lfs.dir, so it's in the system ANSI codepage on Windows
+        -- and needs to be converted to UTF-8 (c.f. genItemTable()).
+        text_needs_utf8_conv = true,
     }
     if attributes.mode == "file" then
         -- set to false to show all files in regular font
@@ -278,13 +281,20 @@ function FileChooser:genItemTable(dirs, files, path)
     end
 
     -- lfs.dir iterated node string may be encoded with some weird codepage on
-    -- Windows we need to encode them to utf-8
+    -- Windows we need to encode them to utf-8. Only convert the entries whose
+    -- text actually came from lfs.dir: the ones we build ourselves (the "../"
+    -- go-up entry, the "current folder" entry) are already UTF-8, and running
+    -- them through the conversion mangles their non-ASCII glyphs ("\u{2B06}"
+    -- becoming "â¬†").
     if ffi.os == "Windows" then
         for _, v in ipairs(item_table) do
-            if v.text then
+            if v.text_needs_utf8_conv then
                 v.text = ffiUtil.multiByteToUTF8(v.text) or ""
             end
         end
+    end
+    for _, v in ipairs(item_table) do
+        v.text_needs_utf8_conv = nil
     end
 
     return item_table
