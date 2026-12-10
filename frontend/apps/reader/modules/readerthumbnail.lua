@@ -3,7 +3,9 @@ local Cache = require("cache")
 local Device = require("device")
 local Geom = require("ui/geometry")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local Notification = require("ui/widget/notification")
 local Persist = require("persist")
+local ffi = require("ffi")
 local RenderImage = require("ui/renderimage")
 local TileCacheItem = require("document/tilecacheitem")
 local UIManager = require("ui/uimanager")
@@ -316,7 +318,13 @@ function ReaderThumbnail:ensureTileGeneration()
                 if tile then
                     req.when_generated_callback(tile, req.batch_id, true)
                 else
-                    if self:startTileGeneration(req) then
+                    local started = self:startTileGeneration(req)
+                    if started == "sync" then
+                        -- Tile was generated and dispatched in-process (platforms
+                        -- without fork()): only do one per round, and let the
+                        -- scheduling loop feed the rest, to keep the UI reactive.
+                        break
+                    elseif started then
                         self.req_in_progress = req
                         break
                     else
@@ -338,6 +346,12 @@ function ReaderThumbnail:ensureTileGeneration()
 end
 
 function ReaderThumbnail:startTileGeneration(request)
+    if ffi.os == "Windows" then
+        -- No fork() on Windows (posix-shim declines it), and attempting
+        -- runInSubProcess() would leak its pipe fds on the failure path:
+        -- go straight to in-process generation.
+        return self:_generateTileInProcess(request)
+    end
     local pid, parent_read_fd = ffiutil.runInSubProcess(function(pid, child_write_fd)
         -- Get page image as if drawn on the screen
         local bb = self:_getPageImage(request.page)
@@ -366,6 +380,139 @@ function ReaderThumbnail:startTileGeneration(request)
     end
     logger.warn("PageBrowserWidget thumbnail start failure:", parent_read_fd)
     return false
+end
+
+--- Synchronous thumbnail generation for platforms without fork() (Windows).
+--- _getPageImage() is designed to be run in a subprocess that dies right
+--- after drawing: it freely tweaks the reader UI and document state without
+--- restoring it (the subprocess exit is its reset mechanism). So we snapshot
+--- everything it touches, run it, and restore everything afterwards.
+--- Returns "sync" when the tile was generated and dispatched to the
+--- requester, or false on failure (caller notifies with a nil tile).
+function ReaderThumbnail:_generateTileInProcess(request)
+    local ui = self.ui
+    local view = ui.view
+    local doc = ui.document
+
+    local saved = {
+        -- _getPageImage() overrides these on the Reader instance
+        saveSettings = ui.saveSettings,
+        statistics = ui.statistics,
+        -- Common view tweaks
+        footer_visible = view.footer_visible,
+        lighten_factor = view.highlight.lighten_factor,
+        select_mode = ui.highlight.select_mode,
+        -- ReaderView layout and state
+        dimen = view.dimen,
+        use_bbox = view.use_bbox,
+        hinting = view.hinting,
+        page_scroll = view.page_scroll,
+        flipping_visible = view.flipping_visible,
+        state_page = view.state.page,
+        state_zoom = view.state.zoom,
+        state_rotation = view.state.rotation,
+        -- Reader state is shared by both backends: only the paging one
+        -- tweaks the dogear width hack
+        dogear_w = view.dogear[1] and view.dogear[1].dimen and view.dogear[1].dimen.w,
+    }
+    if ui.paging then
+        -- kopt (PDF/DJVU) rendering options
+        saved.text_wrap = doc.configurable.text_wrap
+        saved.trim_page = doc.configurable.trim_page
+        saved.auto_straighten = doc.configurable.auto_straighten
+    end
+    if ui.rolling then
+        -- cre (EPUB/FB2/...) rendering options and exact position
+        saved.rendering_state = ui.rolling.rendering_state
+        saved.view_mode = view.view_mode
+        saved.visible_pages = ui.rolling.configurable.visible_pages
+        saved.gamma_level = doc:getGammaLevel()
+        saved.smooth_scaling = doc._smooth_scaling
+        saved.xpointer = doc:getXPointer()
+    end
+
+    -- The view mode switches below may pop up Notification widgets, which
+    -- would appear over the widget asking for the thumbnails
+    local notify_backup = Notification.notify
+    Notification.notify = function() return false end
+
+    local tile
+    local ok, err = xpcall(function()
+        -- Get page image as if drawn on the screen (same as in the subprocess)
+        local bb = self:_getPageImage(request.page)
+        -- Scale it to fit in the requested size
+        local scale_factor = math.min(request.width / bb:getWidth(), request.height / bb:getHeight())
+        local target_w = math.floor(bb:getWidth() * scale_factor)
+        local target_h = math.floor(bb:getHeight() * scale_factor)
+        tile = TileCacheItem:new{
+            bb = RenderImage:scaleBlitBuffer(bb, target_w, target_h, true),
+            pageno = request.page,
+        }
+        tile.size = tonumber(tile.bb.stride) * tile.bb.h
+        bb:free()
+    end, debug.traceback)
+
+    -- Restore everything _getPageImage() has tweaked, even after a failure
+    ui.saveSettings = saved.saveSettings
+    ui.statistics = saved.statistics
+    ui.highlight.select_mode = saved.select_mode
+    view.footer_visible = saved.footer_visible
+    view.highlight.lighten_factor = saved.lighten_factor
+    view.hinting = saved.hinting
+    view.page_scroll = saved.page_scroll
+    view.flipping_visible = saved.flipping_visible
+    view.use_bbox = saved.use_bbox
+    view.state.page = saved.state_page
+    view.state.zoom = saved.state_zoom
+    view.state.rotation = saved.state_rotation
+    if view.dogear[1] and saved.dogear_w then
+        view.dogear[1].dimen.w = saved.dogear_w
+    end
+    if ui.paging then
+        doc.configurable.text_wrap = saved.text_wrap
+        doc.configurable.trim_page = saved.trim_page
+        doc.configurable.auto_straighten = saved.auto_straighten
+        if view.dimen ~= saved.dimen then
+            -- Rebuild the view layout from the restored page/zoom/rotation
+            view:onSetDimensions(saved.dimen)
+        end
+    end
+    if ui.rolling then
+        ui.rolling.rendering_state = saved.rendering_state
+        doc:setGammaIndex(saved.gamma_level)
+        doc:setImageScaling(saved.smooth_scaling)
+        -- Undo the temporary scroll mode exit done by _getPageImage()
+        -- (the ChangeViewMode event it fires re-seeks to the original position)
+        if view.view_mode ~= saved.view_mode then
+            view:onSetViewMode(saved.view_mode)
+        end
+        if ui.rolling.configurable.visible_pages ~= saved.visible_pages then
+            ui.rolling:onSetVisiblePages(saved.visible_pages)
+        end
+        if saved.xpointer then
+            doc:gotoXPointer(saved.xpointer)
+        end
+    end
+    if ui.bookmark then
+        ui.bookmark:onPageUpdate(saved.state_page)
+    end
+    if ui.rolling and ui.pagemap then
+        ui.pagemap:onPageUpdate(saved.state_page)
+    end
+
+    Notification.notify = notify_backup
+
+    if not ok or not tile then
+        logger.warn("PageBrowserWidget in-process thumbnail generation failed:", err)
+        return false
+    end
+    if self.tile_cache then
+        self.tile_cache:insert(request.hash, tile)
+    end
+    if request.when_generated_callback then
+        request.when_generated_callback(tile, request.batch_id, true)
+    end
+    return "sync"
 end
 
 function ReaderThumbnail:checkTileGeneration(request)
