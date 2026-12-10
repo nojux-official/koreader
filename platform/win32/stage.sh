@@ -308,6 +308,19 @@ else
 	msg "no $root/frontend (skipped frontend)"
 fi
 
+# plugins/ is snapshotted the same way: the generic `all:` rule installs it, and
+# that rule resets the whole tree, which is not something we can run against a
+# live release directory. Without this, a plugin change (e.g. the calibre ZeroMQ
+# capability check) never reaches the staged tree.
+if [[ -d $root/plugins ]]; then
+	rm -rf -- "$release/plugins"
+	install -d "$release/plugins"
+	cp -pr -- "$root/plugins/." "$release/plugins/"
+	msg "refreshed plugins/ from the repository"
+else
+	msg "no $root/plugins (skipped plugins)"
+fi
+
 # Fail loudly on what the frontend cannot start without, exactly like section 4
 # does for common/.
 for required in ffi/posix_win32.lua ffi/loadlib.lua ffi/util.lua; do
